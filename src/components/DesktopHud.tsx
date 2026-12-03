@@ -6,6 +6,7 @@ import {
   Camera,
   ChevronDown,
   ChevronUp,
+  ClipboardList,
   Cloud,
   CloudFog,
   CloudLightning,
@@ -25,7 +26,9 @@ import {
   Wifi,
   WifiOff,
   Wrench,
+  X,
 } from 'lucide-react';
+import { RepeatableJobId } from '../game/gtaSystems';
 import { HudSnapshot, WeatherState } from '../types/game';
 import { RadarMinimap } from './RadarMinimap';
 
@@ -55,6 +58,8 @@ interface DesktopHudProps {
   onOpenAaaShowcase: () => void;
   onCycleWeather: () => void;
   onQuickSave: () => void;
+  onStartJob: (id: RepeatableJobId) => void;
+  onCancelMission: () => void;
 }
 
 export const DesktopHud: React.FC<DesktopHudProps> = ({
@@ -76,11 +81,14 @@ export const DesktopHud: React.FC<DesktopHudProps> = ({
   onOpenAaaShowcase,
   onCycleWeather,
   onQuickSave,
+  onStartJob,
+  onCancelMission,
 }) => {
   // 操作鍵預設收起，需要時再展開
   const [dockCollapsed, setDockCollapsed] = useState(true);
   // 右上角快捷按鈕預設收起，只留下快捷鍵切換
   const [quickOpen, setQuickOpen] = useState(false);
+  const [jobsOpen, setJobsOpen] = useState(false);
   const storyLine = useWeatherDialogueLine(hud.story.activeDialogue, hud.weather);
   const WeatherIcon = WEATHER_ICON[hud.weather] ?? Sun;
 
@@ -180,12 +188,22 @@ export const DesktopHud: React.FC<DesktopHudProps> = ({
           )}
 
           {hud.mission.active && (
-            <div className="bg-[#121826]/95 border border-amber-400/50 px-4 py-2.5 rounded-lg">
-              <div className="flex items-center justify-between gap-4">
-                <span className="text-xs font-bold text-amber-400">支線：{hud.mission.title}</span>
-                <span className="text-xs font-bold text-white font-mono-num">
-                  {Math.max(0, Math.ceil(hud.mission.timeLeft))}s
-                </span>
+            <div className="pointer-events-auto bg-[#121826]/95 border border-amber-400/50 px-4 py-2.5 rounded-lg">
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-xs font-bold text-amber-400">差事：{hud.mission.title}</span>
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-bold text-white font-mono-num">
+                    {Math.max(0, Math.ceil(hud.mission.timeLeft))}s
+                  </span>
+                  <button
+                    type="button"
+                    onClick={onCancelMission}
+                    title="放棄目前任務"
+                    className="p-0.5 rounded hover:bg-white/10 text-slate-400 hover:text-rose-300 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
               </div>
               <p className="text-xs text-slate-200 mt-1 leading-relaxed">{hud.mission.objective}</p>
             </div>
@@ -275,6 +293,57 @@ export const DesktopHud: React.FC<DesktopHudProps> = ({
                 )}
                 <span>{hud.mpConnected ? `房間 ${hud.mpRoom} (${hud.mpPlayers.length + 1})` : '單人 · 連線 (L)'}</span>
               </button>
+
+              {hud.gtaFlags.missions && !hud.mission.active && (
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setJobsOpen((v) => !v)}
+                    title="接取布袋外送、計程車載客或冷凍貨運差事"
+                    className="h-9 px-3 rounded-lg bg-[#080d16]/94 hover:bg-slate-800 border border-amber-400/50 text-amber-200 text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap"
+                  >
+                    <ClipboardList className="w-3.5 h-3.5 text-amber-400" />
+                    <span>接單差事</span>
+                  </button>
+                  {jobsOpen && (
+                    <div className="absolute right-0 top-11 z-30 w-56 rounded-xl bg-[#080d16]/98 border border-white/15 shadow-2xl p-2 space-y-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setJobsOpen(false);
+                          onStartJob('delivery_loop');
+                        }}
+                        className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-white/10 text-xs cursor-pointer"
+                      >
+                        <div className="font-bold text-amber-300">外送快遞</div>
+                        <div className="text-[10px] text-slate-400">急件取餐送達 · 推薦機車</div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setJobsOpen(false);
+                          onStartJob('taxi_fare');
+                        }}
+                        className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-white/10 text-xs cursor-pointer"
+                      >
+                        <div className="font-bold text-sky-300">計程車載客</div>
+                        <div className="text-[10px] text-slate-400">沿海據點接駁 · 需四輪汽車</div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setJobsOpen(false);
+                          onStartJob('freight_haul');
+                        }}
+                        className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-white/10 text-xs cursor-pointer"
+                      >
+                        <div className="font-bold text-emerald-300">貨運運輸</div>
+                        <div className="text-[10px] text-slate-400">商港冷鏈直送 · 高額賞金</div>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
 
               <button
                 onClick={() => setQuickOpen((v) => !v)}

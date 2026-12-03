@@ -13,7 +13,8 @@ import { TitleScreen } from './components/TitleScreen';
 import { VehicleWorkshopModal } from './components/VehicleWorkshopModal';
 import { signInWithGooglePopup, signOutFirebase, subscribeFirebaseAuth } from './firebase';
 import { BudaiEngine } from './game/BudaiEngine';
-import { HudSnapshot, PlatformMode, SaveSlotId, TimeOfDay } from './types/game';
+import { DEFAULT_GTA_FLAGS, RepeatableJobId, createEmptyPerfMetrics } from './game/gtaSystems';
+import { GtaFeatureFlags, HudSnapshot, PlatformMode, SaveSlotId, TimeOfDay } from './types/game';
 
 interface ErrorBoundaryProps {
   children: ReactNode;
@@ -244,6 +245,9 @@ const INITIAL_HUD: HudSnapshot = {
   },
   aaaShowcaseCatalog: [],
   customModels: [],
+  gtaFlags: { ...DEFAULT_GTA_FLAGS },
+  perfMetrics: createEmptyPerfMetrics(),
+  rainScreenIntensity: 0,
 };
 
 function BudaiAppContent({ onFatalError }: { onFatalError: (err: Error) => void }) {
@@ -422,6 +426,14 @@ function BudaiAppContent({ onFatalError }: { onFatalError: (err: Error) => void 
         />
       )}
 
+      {hud.phase === 'playing' && hud.rainScreenIntensity > 0.05 && (
+        <div
+          aria-hidden="true"
+          className="fixed inset-0 z-[5] pointer-events-none budai-rain-overlay transition-opacity duration-300"
+          style={{ opacity: Math.min(0.85, hud.rainScreenIntensity * 0.9) }}
+        />
+      )}
+
       {hud.phase === 'playing' && hud.platform === 'desktop' && (
         <DesktopHud
           hud={hud}
@@ -442,6 +454,8 @@ function BudaiAppContent({ onFatalError }: { onFatalError: (err: Error) => void 
           onOpenAaaShowcase={() => setShowAaaShowcase((v) => !v)}
           onCycleWeather={() => engineRef.current?.cycleWeather()}
           onQuickSave={() => handleSaveSlot('autosave')}
+          onStartJob={(id: RepeatableJobId) => engineRef.current?.startRepeatableJob(id)}
+          onCancelMission={() => engineRef.current?.cancelActiveMission()}
         />
       )}
 
@@ -466,6 +480,8 @@ function BudaiAppContent({ onFatalError }: { onFatalError: (err: Error) => void 
           onOpenWorkshop={() => setShowWorkshop(true)}
           onOpenAaaShowcase={() => setShowAaaShowcase((v) => !v)}
           onQuickSave={() => handleSaveSlot('autosave')}
+          onStartJob={(id: RepeatableJobId) => engineRef.current?.startRepeatableJob(id)}
+          onCancelMission={() => engineRef.current?.cancelActiveMission()}
         />
       )}
 
@@ -478,6 +494,9 @@ function BudaiAppContent({ onFatalError }: { onFatalError: (err: Error) => void 
           onSwitchPlatform={handleSelectPlatform}
           onCycleTime={() => engineRef.current?.cycleTimeOfDay()}
           onToggleBloom={() => engineRef.current?.toggleBloom()}
+          onToggleGtaFlag={(key: keyof GtaFeatureFlags, enabled: boolean) =>
+            engineRef.current?.setGtaFlag(key, enabled)
+          }
           onSaveSlot={handleSaveSlot}
           onLoadSlot={handleLoadSlot}
           onDeleteSlot={handleDeleteSlot}

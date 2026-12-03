@@ -64,6 +64,7 @@ export interface HumanVisual {
   leftElbow: THREE.Group;
   rightElbow: THREE.Group;
   handgun?: THREE.Group;
+  umbrella?: THREE.Group;
 }
 
 export type PlayerVisual = HumanVisual;
@@ -2226,7 +2227,7 @@ function getCachedStdMat(key: string, createFn: () => THREE.MeshStandardMaterial
   return m;
 }
 
-function createSneakerMesh(shoeMat: THREE.Material, soleMat: THREE.Material): THREE.Group {
+function createSneakerMesh(shoeMat: THREE.Material, soleMat: THREE.Material, castShadow = true): THREE.Group {
   const g = getHumanGeos();
   const shoe = new THREE.Group();
   const sole = new THREE.Mesh(g.sole, soleMat);
@@ -2236,7 +2237,7 @@ function createSneakerMesh(shoeMat: THREE.Material, soleMat: THREE.Material): TH
   const upper = new THREE.Mesh(g.shoeUpper, shoeMat);
   upper.scale.set(1.04, 0.72, 1.0);
   upper.position.set(0, 0.054, 0.036);
-  upper.castShadow = true;
+  upper.castShadow = castShadow;
   shoe.add(upper);
   return shoe;
 }
@@ -2248,10 +2249,11 @@ export function createRealisticHumanMesh(
   const g = getHumanGeos();
   const root = new THREE.Group();
   const scale = opts.scale ?? 1.0;
+  const castShadow = opts.withShadow !== false;
   root.scale.setScalar(scale);
 
   let contactShadow: THREE.Mesh | null = null;
-  if (shadowTex && opts.withShadow !== false) {
+  if (shadowTex && castShadow) {
     contactShadow = createContactShadowPlane(0.92, 0.92, shadowTex);
     root.add(contactShadow);
   }
@@ -2343,7 +2345,7 @@ export function createRealisticHumanMesh(
   const hipMesh = new THREE.Mesh(g.hip, pantsMat);
   hipMesh.scale.set(1.06, 0.72, 0.74);
   hipMesh.position.set(0, 0.02, 0);
-  hipMesh.castShadow = true;
+  hipMesh.castShadow = castShadow;
   pelvis.add(hipMesh);
 
   // Sculpted Anatomical Torso
@@ -2352,7 +2354,7 @@ export function createRealisticHumanMesh(
   pelvis.add(torso);
 
   const torsoMesh = new THREE.Mesh(g.torso, shirtMat);
-  torsoMesh.castShadow = true;
+  torsoMesh.castShadow = castShadow;
   torso.add(torsoMesh);
 
   const collar = new THREE.Mesh(g.collar, shirtMat);
@@ -2382,7 +2384,7 @@ export function createRealisticHumanMesh(
     const pack = new THREE.Mesh(g.backpack, bpMat);
     pack.scale.set(1.25, 1.0, 0.75);
     pack.position.set(0, 0.31, -0.17);
-    pack.castShadow = true;
+    pack.castShadow = castShadow;
     const pocket = new THREE.Mesh(g.packPocket, beltMat);
     pocket.position.set(0, 0.24, -0.24);
     torso.add(pack, pocket);
@@ -2408,13 +2410,13 @@ export function createRealisticHumanMesh(
   torso.add(head);
 
   const neckMesh = new THREE.Mesh(g.neck, skinMat);
-  neckMesh.castShadow = true;
+  neckMesh.castShadow = castShadow;
   head.add(neckMesh);
 
   const skullMesh = new THREE.Mesh(g.skull, faceMat);
   skullMesh.scale.set(0.92, 1.12, 0.98);
   skullMesh.position.set(0, 0.205, 0.01);
-  skullMesh.castShadow = true;
+  skullMesh.castShadow = castShadow;
   head.add(skullMesh);
 
   const nose = new THREE.Mesh(g.nose, skinMat);
@@ -2447,7 +2449,7 @@ export function createRealisticHumanMesh(
     );
     shell.position.set(0, 0.22, 0.0);
     shell.rotation.x = -0.18;
-    shell.castShadow = true;
+    shell.castShadow = castShadow;
     const rim = new THREE.Mesh(new THREE.TorusGeometry(0.152, 0.014, 6, 20), beltMat);
     rim.rotation.x = Math.PI / 2 - 0.18;
     rim.position.set(0, 0.19, 0.0);
@@ -2484,7 +2486,7 @@ export function createRealisticHumanMesh(
 
     if (headgear === 'ponytail') {
       const tailMesh = new THREE.Mesh(g.ponytail, hairMat);
-      tailMesh.castShadow = true;
+      tailMesh.castShadow = castShadow;
       head.add(tailMesh);
     } else if (headgear === 'police_cap') {
       const capMat = getCachedStdMat('police_cap', () =>
@@ -2530,7 +2532,7 @@ export function createRealisticHumanMesh(
     legHip.position.set(sideX, -0.02, 0);
 
     const thigh = new THREE.Mesh(g.thigh, pantsMat);
-    thigh.castShadow = true;
+    thigh.castShadow = castShadow;
     legHip.add(thigh);
 
     const knee = new THREE.Group();
@@ -2541,10 +2543,10 @@ export function createRealisticHumanMesh(
     knee.add(kneeCap);
 
     const calf = new THREE.Mesh(g.calf, pantsMat);
-    calf.castShadow = true;
+    calf.castShadow = castShadow;
     knee.add(calf);
 
-    const shoe = createSneakerMesh(shoeMat, soleMat);
+    const shoe = createSneakerMesh(shoeMat, soleMat, castShadow);
     shoe.position.set(0, -0.46, 0);
     knee.add(shoe);
 
@@ -2567,7 +2569,7 @@ export function createRealisticHumanMesh(
     const upperMat = isLongSleeve ? shirtMat : skinMat;
     const sleeve = new THREE.Mesh(g.sleeve, shirtMat);
     const upper = new THREE.Mesh(g.upperArm, upperMat);
-    upper.castShadow = true;
+    upper.castShadow = castShadow;
     shoulder.add(upper, sleeve);
 
     const elbow = new THREE.Group();
@@ -2578,7 +2580,7 @@ export function createRealisticHumanMesh(
     elbow.add(elbowJoint);
 
     const forearm = new THREE.Mesh(g.forearm, upperMat);
-    forearm.castShadow = true;
+    forearm.castShadow = castShadow;
     elbow.add(forearm);
 
     const hand = new THREE.Mesh(g.hand, skinMat);
@@ -2599,7 +2601,7 @@ export function createRealisticHumanMesh(
   return {
     root,
     contactShadow,
-    shadowCasters: collectShadowCasters(root),
+    shadowCasters: castShadow ? collectShadowCasters(root) : [],
     pelvis,
     torso,
     head,
@@ -2743,6 +2745,41 @@ export function attachHandgun(human: HumanVisual): THREE.Group {
   return gun;
 }
 
+let sharedUmbrellaCanopyGeo: THREE.ConeGeometry | null = null;
+let sharedUmbrellaShaftGeo: THREE.CylinderGeometry | null = null;
+export function attachUmbrella(human: HumanVisual, colorHex = 0x0284c7): THREE.Group {
+  if (human.umbrella) return human.umbrella;
+  if (!sharedUmbrellaCanopyGeo) {
+    sharedUmbrellaCanopyGeo = new THREE.ConeGeometry(0.56, 0.24, 8);
+  }
+  if (!sharedUmbrellaShaftGeo) {
+    sharedUmbrellaShaftGeo = new THREE.CylinderGeometry(0.012, 0.012, 0.72, 6);
+  }
+  const canopyMat = getCachedStdMat(`umbrella_${colorHex}`, () =>
+    new THREE.MeshStandardMaterial({
+      color: colorHex,
+      roughness: 0.45,
+      side: THREE.DoubleSide,
+    })
+  );
+  const shaftMat = getCachedStdMat('umbrella_shaft', () =>
+    new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.4, metalness: 0.6 })
+  );
+
+  const umb = new THREE.Group();
+  const shaft = new THREE.Mesh(sharedUmbrellaShaftGeo, shaftMat);
+  shaft.position.set(0, 0.36, 0);
+  const canopy = new THREE.Mesh(sharedUmbrellaCanopyGeo, canopyMat);
+  canopy.position.set(0, 0.72, 0);
+  umb.add(shaft, canopy);
+  umb.position.set(0.05, 0.48, 0.14);
+  umb.rotation.x = 0.14;
+  umb.visible = false;
+  human.torso.add(umb);
+  human.umbrella = umb;
+  return umb;
+}
+
 export function createProtagonistMesh(
   id: ProtagonistId,
   shadowTex: THREE.Texture
@@ -2834,86 +2871,118 @@ export function populateVehicleWithNpcCrew(
   }
 }
 
+interface CachedVesselBundle {
+  hullGeo: THREE.BoxGeometry;
+  bowGeo: THREE.ConeGeometry;
+  stripeGeo: THREE.BoxGeometry;
+  deckGeo: THREE.BoxGeometry;
+  cabinGeo: THREE.BoxGeometry;
+  winGeo: THREE.BoxGeometry;
+  mastGeo: THREE.CylinderGeometry;
+  boomGeo: THREE.CylinderGeometry;
+  lampGeo: THREE.SphereGeometry;
+  hullMat: THREE.MeshStandardMaterial;
+  trimMat: THREE.MeshStandardMaterial;
+  deckMat: THREE.MeshStandardMaterial;
+  cabinMat: THREE.MeshStandardMaterial;
+  glassMat: THREE.MeshPhysicalMaterial;
+  lampMat: THREE.MeshStandardMaterial;
+}
+let cachedBoatBundle: CachedVesselBundle | null = null;
+
 export function createFishingBoatMesh(): THREE.Group {
+  if (!cachedBoatBundle) {
+    cachedBoatBundle = {
+      hullGeo: new THREE.BoxGeometry(4.2, 1.5, 13.5),
+      bowGeo: new THREE.ConeGeometry(2.1, 3.6, 4),
+      stripeGeo: new THREE.BoxGeometry(4.32, 0.24, 13.6),
+      deckGeo: new THREE.BoxGeometry(3.8, 0.2, 12.6),
+      cabinGeo: new THREE.BoxGeometry(2.8, 2.2, 3.6),
+      winGeo: new THREE.BoxGeometry(2.86, 0.65, 2.6),
+      mastGeo: new THREE.CylinderGeometry(0.1, 0.14, 4.4, 8),
+      boomGeo: new THREE.CylinderGeometry(0.06, 0.06, 5.2, 8),
+      lampGeo: new THREE.SphereGeometry(0.22, 8, 8),
+      hullMat: new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        map: getSteelTex(0x1e40af),
+        roughness: 0.62,
+        metalness: 0.16,
+        envMapIntensity: 0.45,
+      }),
+      trimMat: new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        map: getSteelTex(0xdc2626),
+        roughness: 0.62,
+        envMapIntensity: 0.3,
+      }),
+      deckMat: new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        map: getSteelTex(0xdbe2ea),
+        roughness: 0.85,
+        envMapIntensity: 0.25,
+      }),
+      cabinMat: new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        map: getSteelTex(0xf1f5f9),
+        roughness: 0.7,
+        envMapIntensity: 0.3,
+      }),
+      glassMat: new THREE.MeshPhysicalMaterial({
+        color: 0x0f172a,
+        roughness: 0.12,
+        clearcoat: 0.75,
+        envMapIntensity: 0.9,
+      }),
+      lampMat: new THREE.MeshStandardMaterial({
+        color: 0xfef08a,
+        emissive: 0xfacc15,
+        emissiveIntensity: 1.5,
+      }),
+    };
+  }
+  const b = cachedBoatBundle;
   const boat = new THREE.Group();
 
-  const hullMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    map: getSteelTex(0x1e40af),
-    roughness: 0.62,
-    metalness: 0.16,
-    envMapIntensity: 0.45,
-  });
-  const trimMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    map: getSteelTex(0xdc2626),
-    roughness: 0.62,
-    envMapIntensity: 0.3,
-  });
-  const deckMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    map: getSteelTex(0xdbe2ea),
-    roughness: 0.85,
-    envMapIntensity: 0.25,
-  });
-  const cabinMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    map: getSteelTex(0xf1f5f9),
-    roughness: 0.7,
-    envMapIntensity: 0.3,
-  });
-  const glassMat = new THREE.MeshPhysicalMaterial({
-    color: 0x0f172a,
-    roughness: 0.12,
-    clearcoat: 0.75,
-    envMapIntensity: 0.9,
-  });
-  const lampMat = new THREE.MeshStandardMaterial({
-    color: 0xfef08a,
-    emissive: 0xfacc15,
-    emissiveIntensity: 1.5,
-  });
-
-  const hull = new THREE.Mesh(new THREE.BoxGeometry(4.2, 1.5, 13.5), hullMat);
+  const hull = new THREE.Mesh(b.hullGeo, b.hullMat);
   hull.position.set(0, 0.4, 0);
   hull.castShadow = true;
   boat.add(hull);
 
-  const bow = new THREE.Mesh(new THREE.ConeGeometry(2.1, 3.6, 4), hullMat);
+  const bow = new THREE.Mesh(b.bowGeo, b.hullMat);
   bow.rotation.x = Math.PI / 2;
   bow.rotation.y = Math.PI / 4;
   bow.scale.set(1, 1, 0.55);
   bow.position.set(0, 0.45, 8.2);
   boat.add(bow);
 
-  const stripe = new THREE.Mesh(new THREE.BoxGeometry(4.32, 0.24, 13.6), trimMat);
+  const stripe = new THREE.Mesh(b.stripeGeo, b.trimMat);
   stripe.position.set(0, 1.15, 0);
   boat.add(stripe);
 
-  const deck = new THREE.Mesh(new THREE.BoxGeometry(3.8, 0.2, 12.6), deckMat);
+  const deck = new THREE.Mesh(b.deckGeo, b.deckMat);
   deck.position.set(0, 1.2, 0);
   boat.add(deck);
 
-  const cabin = new THREE.Mesh(new THREE.BoxGeometry(2.8, 2.2, 3.6), cabinMat);
+  const cabin = new THREE.Mesh(b.cabinGeo, b.cabinMat);
   cabin.position.set(0, 2.35, -1.8);
   cabin.castShadow = true;
   boat.add(cabin);
 
-  const cabinWindow = new THREE.Mesh(new THREE.BoxGeometry(2.86, 0.65, 2.6), glassMat);
+  const cabinWindow = new THREE.Mesh(b.winGeo, b.glassMat);
   cabinWindow.position.set(0, 2.65, -1.3);
   boat.add(cabinWindow);
 
-  const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.14, 4.4, 8), cabinMat);
+  const mast = new THREE.Mesh(b.mastGeo, b.cabinMat);
   mast.position.set(0, 4.4, -1.2);
   boat.add(mast);
 
-  const boom = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, 5.2, 8), cabinMat);
+  const boom = new THREE.Mesh(b.boomGeo, b.cabinMat);
   boom.rotation.x = Math.PI / 2;
   boom.position.set(0, 5.2, 0.6);
   boat.add(boom);
 
   for (let i = 0; i < 3; i++) {
-    const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.22, 8, 8), lampMat);
+    const lamp = new THREE.Mesh(b.lampGeo, b.lampMat);
     lamp.position.set(0, 4.95, -0.4 + i * 1.4);
     boat.add(lamp);
   }
@@ -2921,63 +2990,97 @@ export function createFishingBoatMesh(): THREE.Group {
   return boat;
 }
 
-export function createFerryShipMesh(): THREE.Group {
-  const ship = new THREE.Group();
-  const hullMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    map: getSteelTex(0x0f172a),
-    roughness: 0.58,
-    metalness: 0.24,
-    envMapIntensity: 0.45,
-  });
-  const upperMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    map: getSteelTex(0xf8fafc),
-    roughness: 0.52,
-    envMapIntensity: 0.35,
-  });
-  const stripeMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    map: getSteelTex(0x0284c7),
-    roughness: 0.48,
-  });
-  const glassMat = new THREE.MeshPhysicalMaterial({ color: 0x0b1628, roughness: 0.1, clearcoat: 0.85, envMapIntensity: 0.95 });
+interface CachedFerryBundle {
+  hullGeo: THREE.BoxGeometry;
+  bowGeo: THREE.ConeGeometry;
+  bandGeo: THREE.BoxGeometry;
+  deck1Geo: THREE.BoxGeometry;
+  winGeo: THREE.BoxGeometry;
+  bridgeGeo: THREE.BoxGeometry;
+  bridgeWinGeo: THREE.BoxGeometry;
+  funnelGeo: THREE.CylinderGeometry;
+  hullMat: THREE.MeshStandardMaterial;
+  upperMat: THREE.MeshStandardMaterial;
+  stripeMat: THREE.MeshStandardMaterial;
+  glassMat: THREE.MeshPhysicalMaterial;
+}
+let cachedFerryBundle: CachedFerryBundle | null = null;
 
-  const hull = new THREE.Mesh(new THREE.BoxGeometry(8.5, 3.2, 34), hullMat);
+export function createFerryShipMesh(): THREE.Group {
+  if (!cachedFerryBundle) {
+    cachedFerryBundle = {
+      hullGeo: new THREE.BoxGeometry(8.5, 3.2, 34),
+      bowGeo: new THREE.ConeGeometry(4.25, 8.5, 4),
+      bandGeo: new THREE.BoxGeometry(8.65, 0.6, 34.2),
+      deck1Geo: new THREE.BoxGeometry(7.6, 2.8, 25),
+      winGeo: new THREE.BoxGeometry(7.72, 1.0, 21),
+      bridgeGeo: new THREE.BoxGeometry(6.8, 2.2, 7.5),
+      bridgeWinGeo: new THREE.BoxGeometry(6.95, 0.9, 6.2),
+      funnelGeo: new THREE.CylinderGeometry(0.9, 1.2, 3.2, 10),
+      hullMat: new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        map: getSteelTex(0x0f172a),
+        roughness: 0.58,
+        metalness: 0.24,
+        envMapIntensity: 0.45,
+      }),
+      upperMat: new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        map: getSteelTex(0xf8fafc),
+        roughness: 0.52,
+        envMapIntensity: 0.35,
+      }),
+      stripeMat: new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        map: getSteelTex(0x0284c7),
+        roughness: 0.48,
+      }),
+      glassMat: new THREE.MeshPhysicalMaterial({
+        color: 0x0b1628,
+        roughness: 0.1,
+        clearcoat: 0.85,
+        envMapIntensity: 0.95,
+      }),
+    };
+  }
+  const f = cachedFerryBundle;
+  const ship = new THREE.Group();
+
+  const hull = new THREE.Mesh(f.hullGeo, f.hullMat);
   hull.position.set(0, 1.2, 0);
   hull.castShadow = true;
   ship.add(hull);
 
-  const bow = new THREE.Mesh(new THREE.ConeGeometry(4.25, 8.5, 4), hullMat);
+  const bow = new THREE.Mesh(f.bowGeo, f.hullMat);
   bow.rotation.x = Math.PI / 2;
   bow.rotation.y = Math.PI / 4;
   bow.scale.set(1, 1, 0.58);
   bow.position.set(0, 1.2, 20.5);
   ship.add(bow);
 
-  const blueBand = new THREE.Mesh(new THREE.BoxGeometry(8.65, 0.6, 34.2), stripeMat);
+  const blueBand = new THREE.Mesh(f.bandGeo, f.stripeMat);
   blueBand.position.set(0, 2.7, 0);
   ship.add(blueBand);
 
-  const deck1 = new THREE.Mesh(new THREE.BoxGeometry(7.6, 2.8, 25), upperMat);
+  const deck1 = new THREE.Mesh(f.deck1Geo, f.upperMat);
   deck1.position.set(0, 4.2, -2);
   deck1.castShadow = true;
   ship.add(deck1);
 
-  const winStrip = new THREE.Mesh(new THREE.BoxGeometry(7.72, 1.0, 21), glassMat);
+  const winStrip = new THREE.Mesh(f.winGeo, f.glassMat);
   winStrip.position.set(0, 4.4, -1.5);
   ship.add(winStrip);
 
-  const bridge = new THREE.Mesh(new THREE.BoxGeometry(6.8, 2.2, 7.5), upperMat);
+  const bridge = new THREE.Mesh(f.bridgeGeo, f.upperMat);
   bridge.position.set(0, 6.6, 4.5);
   bridge.castShadow = true;
   ship.add(bridge);
 
-  const bridgeWin = new THREE.Mesh(new THREE.BoxGeometry(6.95, 0.9, 6.2), glassMat);
+  const bridgeWin = new THREE.Mesh(f.bridgeWinGeo, f.glassMat);
   bridgeWin.position.set(0, 6.8, 4.9);
   ship.add(bridgeWin);
 
-  const funnel = new THREE.Mesh(new THREE.CylinderGeometry(0.9, 1.2, 3.2, 10), stripeMat);
+  const funnel = new THREE.Mesh(f.funnelGeo, f.stripeMat);
   funnel.position.set(0, 6.9, -9.5);
   ship.add(funnel);
 

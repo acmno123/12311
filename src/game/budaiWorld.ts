@@ -1,14 +1,20 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { LandmarkDef, SchoolCampusDef } from '../types/game';
+import { HIGH_SPEED_SIGNAL_BREAK_KMH, STREETLAMP_HEIGHT_M } from './gtaSystems';
 import {
+  ActionRingBatchEntry,
   addInteriorAction,
   BoxCollider,
   BuildingBuildContext,
   buildEnterableBuilding,
   buildEnterableTownHouse,
   createTownHouseAssetCache,
+  createTownHouseBatcher,
+  flushActionRings,
+  flushTownHouseBatcher,
   InteriorActionZone,
+  InteriorCullGroup,
   InteriorZone,
   populateCottageInterior,
   populateFishMarketInterior,
@@ -214,6 +220,7 @@ export interface WorldRefs {
   paddleWheels: THREE.Mesh[];
   interiorZones: InteriorZone[];
   interiorActions: InteriorActionZone[];
+  interiorCullGroups: InteriorCullGroup[];
   buildingFootprints: BuildingFootprint[];
   schoolCampuses: SchoolCampusDef[];
   studentSpawnSpecs: CampusStudentSpawn[];
@@ -238,6 +245,7 @@ export interface WorldRefs {
   isWaterAt: (x: number, z: number) => boolean;
   isShallowWadingAt: (x: number, z: number) => boolean;
   updateSignals: (time: number) => void;
+  updatePaddleWheels: (time: number, px: number, pz: number) => void;
   checkVehicleKnockdown: (
     x: number,
     y: number,
@@ -245,9 +253,10 @@ export interface WorldRefs {
     radius: number,
     vx: number,
     vz: number
-  ) => { hits: number; extinguishedLamp: boolean };
+  ) => { hits: number; extinguishedLamp: boolean; highSpeedSignalBreak: boolean };
   updateKnockdowns: (dt: number, signalTime: number) => void;
   getDistrictAt: (x: number, z: number, currentY?: number) => string;
+  dispose: () => void;
   sprayZone: { x: number; z: number; radius: number };
   fuelZone: { x: number; z: number; radius: number };
   missionTriggers: Array<{
@@ -277,9 +286,13 @@ export function buildBudaiWorld(
   isSoftwareGl: boolean,
   isMobileProfile: boolean
 ): WorldRefs {
+  const initialSceneChildren = new Set(scene.children);
   const colliders: BoxCollider[] = [];
   const interiorZones: InteriorZone[] = [];
   const interiorActions: InteriorActionZone[] = [];
+  const interiorCullGroups: InteriorCullGroup[] = [];
+  const townHouseBatcher = createTownHouseBatcher();
+  const actionRingBatch: ActionRingBatchEntry[] = [];
   const buildingFootprints: BuildingFootprint[] = [];
   const ramps: StuntRamp[] = [
     { x: -790, z: -98, halfW: 3.8, halfL: 6.5, yaw: 0, height: 3.3 },
@@ -301,6 +314,40 @@ export function buildBudaiWorld(
     return item;
   };
 
+  // 靜態箱體批處理收集器：將大量橋面、護欄、防波堤與水閘門合併為少數 InstancedMesh 降低 Draw Calls
+  const staticBoxEntries: Array<{
+    mat: THREE.Material;
+    matrix: THREE.Matrix4;
+    castShadow: boolean;
+    receiveShadow: boolean;
+  }> = [];
+  const _sbPos = new THREE.Vector3();
+  const _sbQuat = new THREE.Quaternion();
+  const _sbEuler = new THREE.Euler();
+  const _sbScale = new THREE.Vector3();
+  const pushStaticBox = (
+    mat: THREE.Material,
+    sx: number,
+    sy: number,
+    sz: number,
+    px: number,
+    py: number,
+    pz: number,
+    rotX = 0,
+    rotY = 0,
+    rotZ = 0,
+    receiveShadow = false,
+    castShadow = false
+  ) => {
+    const m = new THREE.Matrix4();
+    _sbPos.set(px, py, pz);
+    _sbEuler.set(rotX, rotY, rotZ);
+    _sbQuat.setFromEuler(_sbEuler);
+    _sbScale.set(sx, sy, sz);
+    m.compose(_sbPos, _sbQuat, _sbScale);
+    staticBoxEntries.push({ mat, matrix: m, castShadow, receiveShadow });
+  };
+
   // Pre-allocated rigid-body knockdown system for streetlamps, road signs & traffic signals (6s restore)
   interface InstMatrixPart {
     inst: THREE.InstancedMesh;
@@ -318,6 +365,16 @@ export function buildBudaiWorld(
     axisX: number;
     axisZ: number;
     parts: InstMatrixPart[];
+    mastParts?: InstMatrixPart[];
+    armParts?: InstMatrixPart[];
+    armJointX?: number;
+    armJointY?: number;
+    armJointZ?: number;
+    highSpeedBroken?: boolean;
+    debrisSlotStart?: number;
+    debrisHeadX?: number;
+    debrisHeadY?: number;
+    debrisHeadZ?: number;
     lightOffParts?: InstMatrixPart[];
     lampHeadIdx?: number;
     sigMastIdx?: number;
@@ -587,38 +644,20 @@ export function buildBudaiWorld(
       envMapIntensity: 0.24,
     })
   );
-  const northBreakwater = new THREE.Mesh(track(new THREE.BoxGeometry(640, 3.6, 30)), quayMat);
-  northBreakwater.position.set(-2160, -0.8, 235);
-  const southBreakwater = new THREE.Mesh(track(new THREE.BoxGeometry(640, 3.6, 30)), quayMat);
-  southBreakwater.position.set(-2160, -0.8, 505);
-  const fishQuay = new THREE.Mesh(track(new THREE.BoxGeometry(2.8, 2.8, 240)), quayMat);
-  fishQuay.position.set(-141.4, -1.1, 100);
-  const westSeawall = new THREE.Mesh(track(new THREE.BoxGeometry(4.0, 2.8, 3620)), quayMat);
-  westSeawall.position.set(-142, -1.1, 2390);
-  const beimenWestSeawall = new THREE.Mesh(track(new THREE.BoxGeometry(4.0, 2.8, 5050)), quayMat);
-  beimenWestSeawall.position.set(-1842, -1.1, 10825);
-  const estuaryNorthBank = new THREE.Mesh(track(new THREE.BoxGeometry(2600, 2.6, 3.5)), quayMat);
-  estuaryNorthBank.position.set(1160, -1.3, 7400);
-  const beimenNorthBank = new THREE.Mesh(track(new THREE.BoxGeometry(4300, 2.6, 3.5)), quayMat);
-  beimenNorthBank.position.set(310, -1.3, 8300);
-  const northSeawall = new THREE.Mesh(track(new THREE.BoxGeometry(2600, 2.8, 4.0)), quayMat);
-  northSeawall.position.set(1160, -1.1, -4380);
-  const canalBankN = new THREE.Mesh(track(new THREE.BoxGeometry(2600, 2.6, 2.6)), quayMat);
-  canalBankN.position.set(1150, -1.3, -81.3);
-  const canalBankS = new THREE.Mesh(track(new THREE.BoxGeometry(2600, 2.6, 2.6)), quayMat);
-  canalBankS.position.set(1150, -1.3, -18.7);
-  scene.add(
-    northBreakwater,
-    southBreakwater,
-    fishQuay,
-    westSeawall,
-    beimenWestSeawall,
-    estuaryNorthBank,
-    beimenNorthBank,
-    northSeawall,
-    canalBankN,
-    canalBankS
-  );
+  [
+    [640, 3.6, 30, -2160, -0.8, 235],
+    [640, 3.6, 30, -2160, -0.8, 505],
+    [2.8, 2.8, 240, -141.4, -1.1, 100],
+    [4.0, 2.8, 3620, -142, -1.1, 2390],
+    [4.0, 2.8, 5050, -1842, -1.1, 10825],
+    [2600, 2.6, 3.5, 1160, -1.3, 7400],
+    [4300, 2.6, 3.5, 310, -1.3, 8300],
+    [2600, 2.8, 4.0, 1160, -1.1, -4380],
+    [2600, 2.6, 2.6, 1150, -1.3, -81.3],
+    [2600, 2.6, 2.6, 1150, -1.3, -18.7],
+  ].forEach(([sx, sy, sz, px, py, pz]) => {
+    pushStaticBox(quayMat, sx, sy, sz, px, py, pz);
+  });
 
   // Outer Sandbar (外傘頂洲南端沙洲)
   const sandbarTex = track(createSandbarTexture(maxAnisotropy));
@@ -630,7 +669,7 @@ export function buildBudaiWorld(
   outerSandbar.receiveShadow = true;
   scene.add(outerSandbar);
 
-  // Paddy Fields across Daliao / Zhenliao eastern plains
+  // Paddy Fields across Daliao / Zhenliao eastern plains (1 InstancedMesh)
   const paddyTex = track(createPaddyFieldTexture(maxAnisotropy));
   const paddyMat = track(
     new THREE.MeshStandardMaterial({
@@ -644,16 +683,24 @@ export function buildBudaiWorld(
     })
   );
   const paddyUnitGeo = track(new THREE.PlaneGeometry(1, 1));
-  BUDAI_PADDY_FIELDS.forEach(([px, pz, pw, pd]) => {
-    const paddy = new THREE.Mesh(paddyUnitGeo, paddyMat);
-    paddy.rotation.x = -Math.PI / 2;
-    paddy.scale.set(pw, pd, 1);
-    paddy.position.set(px, 0.015, pz);
-    paddy.receiveShadow = true;
-    scene.add(paddy);
-  });
+  paddyUnitGeo.rotateX(-Math.PI / 2);
+  const pDummy = new THREE.Object3D();
+  if (BUDAI_PADDY_FIELDS.length > 0) {
+    const paddyInst = new THREE.InstancedMesh(paddyUnitGeo, paddyMat, BUDAI_PADDY_FIELDS.length);
+    paddyInst.receiveShadow = true;
+    BUDAI_PADDY_FIELDS.forEach(([px, pz, pw, pd], idx) => {
+      pDummy.position.set(px, 0.015, pz);
+      pDummy.rotation.set(0, 0, 0);
+      pDummy.scale.set(pw, 1, pd);
+      pDummy.updateMatrix();
+      paddyInst.setMatrixAt(idx, pDummy.matrix);
+    });
+    paddyInst.instanceMatrix.needsUpdate = true;
+    paddyInst.computeBoundingSphere();
+    scene.add(paddyInst);
+  }
 
-  // Lush Grasslands (草地) & Wild Grass Tufts in Sparse Countryside Zones
+  // Lush Grasslands (草地) & Wild Grass Tufts in Sparse Countryside Zones (1 InstancedMesh)
   const lushGrassTex = track(createLushGrassTexture(maxAnisotropy));
   const lushGrassMat = track(
     new THREE.MeshStandardMaterial({
@@ -667,23 +714,30 @@ export function buildBudaiWorld(
     })
   );
   const grassTuftCoords: Array<[number, number]> = [];
-  BUDAI_GRASSLANDS.forEach((gr, gIdx) => {
-    const meadow = new THREE.Mesh(track(new THREE.PlaneGeometry(gr.w, gr.d)), lushGrassMat);
-    meadow.rotation.x = -Math.PI / 2;
-    meadow.position.set(gr.cx, 0.016, gr.cz);
-    meadow.receiveShadow = true;
-    scene.add(meadow);
+  if (BUDAI_GRASSLANDS.length > 0) {
+    const meadowInst = new THREE.InstancedMesh(paddyUnitGeo, lushGrassMat, BUDAI_GRASSLANDS.length);
+    meadowInst.receiveShadow = true;
+    BUDAI_GRASSLANDS.forEach((gr, gIdx) => {
+      pDummy.position.set(gr.cx, 0.016, gr.cz);
+      pDummy.rotation.set(0, 0, 0);
+      pDummy.scale.set(gr.w, 1, gr.d);
+      pDummy.updateMatrix();
+      meadowInst.setMatrixAt(gIdx, pDummy.matrix);
 
-    const stepX = Math.max(24, gr.w / 8);
-    const stepZ = Math.max(24, gr.d / 7);
-    for (let x = gr.cx - gr.w * 0.44; x <= gr.cx + gr.w * 0.44; x += stepX) {
-      for (let z = gr.cz - gr.d * 0.44; z <= gr.cz + gr.d * 0.44; z += stepZ) {
-        const jx = x + (((gIdx * 17 + x) % 11) - 5);
-        const jz = z + (((gIdx * 23 + z) % 11) - 5);
-        if (!isWaterPure(jx, jz)) grassTuftCoords.push([jx, jz]);
+      const stepX = Math.max(24, gr.w / 8);
+      const stepZ = Math.max(24, gr.d / 7);
+      for (let x = gr.cx - gr.w * 0.44; x <= gr.cx + gr.w * 0.44; x += stepX) {
+        for (let z = gr.cz - gr.d * 0.44; z <= gr.cz + gr.d * 0.44; z += stepZ) {
+          const jx = x + (((gIdx * 17 + x) % 11) - 5);
+          const jz = z + (((gIdx * 23 + z) % 11) - 5);
+          if (!isWaterPure(jx, jz)) grassTuftCoords.push([jx, jz]);
+        }
       }
-    }
-  });
+    });
+    meadowInst.instanceMatrix.needsUpdate = true;
+    meadowInst.computeBoundingSphere();
+    scene.add(meadowInst);
+  }
   if (grassTuftCoords.length > 0) {
     const tuftGeo = track(new THREE.ConeGeometry(0.45, 0.95, 5));
     tuftGeo.translate(0, 0.42, 0);
@@ -892,17 +946,11 @@ export function buildBudaiWorld(
     scene.add(streamSurface);
 
     if (st.axis === 'ew') {
-      const bankN = new THREE.Mesh(track(new THREE.BoxGeometry(sw, 0.85, 1.4)), quayMat);
-      bankN.position.set(scx, -0.35, st.minZ - 0.7);
-      const bankS = bankN.clone();
-      bankS.position.set(scx, -0.35, st.maxZ + 0.7);
-      scene.add(bankN, bankS);
+      pushStaticBox(quayMat, sw, 0.85, 1.4, scx, -0.35, st.minZ - 0.7);
+      pushStaticBox(quayMat, sw, 0.85, 1.4, scx, -0.35, st.maxZ + 0.7);
     } else {
-      const bankW = new THREE.Mesh(track(new THREE.BoxGeometry(1.4, 0.85, sd)), quayMat);
-      bankW.position.set(st.minX - 0.7, -0.35, scz);
-      const bankE = bankW.clone();
-      bankE.position.set(st.maxX + 0.7, -0.35, scz);
-      scene.add(bankW, bankE);
+      pushStaticBox(quayMat, 1.4, 0.85, sd, st.minX - 0.7, -0.35, scz);
+      pushStaticBox(quayMat, 1.4, 0.85, sd, st.maxX + 0.7, -0.35, scz);
     }
   });
 
@@ -997,8 +1045,9 @@ export function buildBudaiWorld(
     })
   );
 
-  const makeUvScaledPlane = (w: number, len: number, repY: number) => {
-    const geo = track(new THREE.PlaneGeometry(w, len));
+  const makeUvScaledPlane = (w: number, len: number, repY: number, isTracked = true) => {
+    const rawGeo = new THREE.PlaneGeometry(w, len);
+    const geo = isTracked ? track(rawGeo) : rawGeo;
     const uv = geo.attributes.uv;
     for (let i = 0; i < uv.count; i++) {
       uv.setY(i, uv.getY(i) * repY);
@@ -1007,71 +1056,154 @@ export function buildBudaiWorld(
     return geo;
   };
 
-  for (const span of ROAD_SPANS) {
-    const len = span.max - span.min;
-    const mat = span.lanes === 4 ? road4LaneMat : sharedRoadMat;
-    const mesh = new THREE.Mesh(
-      makeUvScaledPlane(span.width, len, Math.max(1, Math.round(len / 18))),
-      mat
-    );
-    mesh.rotation.x = -Math.PI / 2;
-    if (span.axis === 'ew') {
-      mesh.rotation.z = Math.PI / 2;
-      mesh.position.set((span.min + span.max) / 2, 0.055, span.coord);
-    } else {
-      mesh.position.set(span.coord, 0.045, (span.min + span.max) / 2);
-    }
+  const _planeDummy = new THREE.Object3D();
+  const collectTransformedRoadPlane = (
+    bucket: THREE.BufferGeometry[],
+    w: number,
+    len: number,
+    repY: number,
+    px: number,
+    py: number,
+    pz: number,
+    rotX: number,
+    rotZ: number
+  ) => {
+    const g = makeUvScaledPlane(w, len, repY, false);
+    _planeDummy.position.set(px, py, pz);
+    _planeDummy.rotation.set(rotX, 0, rotZ);
+    _planeDummy.scale.set(1, 1, 1);
+    _planeDummy.updateMatrix();
+    g.applyMatrix4(_planeDummy.matrix);
+    bucket.push(g);
+  };
+
+  const flushMergedPlanes = (bucket: THREE.BufferGeometry[], mat: THREE.Material) => {
+    if (bucket.length === 0) return;
+    const merged = mergeGeometries(bucket, false);
+    bucket.forEach((g) => g.dispose());
+    if (!merged) return;
+    merged.computeBoundingBox();
+    merged.computeBoundingSphere();
+    const mesh = new THREE.Mesh(track(merged), mat);
     mesh.receiveShadow = true;
     scene.add(mesh);
+  };
+
+  const road2LaneGeos: THREE.BufferGeometry[] = [];
+  const road4LaneGeos: THREE.BufferGeometry[] = [];
+  const narrowAlleyGeos: THREE.BufferGeometry[] = [];
+  const rampPlaneGeos: THREE.BufferGeometry[] = [];
+
+  for (const span of ROAD_SPANS) {
+    const len = span.max - span.min;
+    const bucket = span.lanes === 4 ? road4LaneGeos : road2LaneGeos;
+    if (span.axis === 'ew') {
+      collectTransformedRoadPlane(
+        bucket,
+        span.width,
+        len,
+        Math.max(1, Math.round(len / 18)),
+        (span.min + span.max) / 2,
+        0.055,
+        span.coord,
+        -Math.PI / 2,
+        Math.PI / 2
+      );
+    } else {
+      collectTransformedRoadPlane(
+        bucket,
+        span.width,
+        len,
+        Math.max(1, Math.round(len / 18)),
+        span.coord,
+        0.045,
+        (span.min + span.max) / 2,
+        -Math.PI / 2,
+        0
+      );
+    }
   }
+  flushMergedPlanes(road2LaneGeos, sharedRoadMat);
+  flushMergedPlanes(road4LaneGeos, road4LaneMat);
 
   // Sparse narrow single-lane alleys (~4.8m wide: fits 1 car + 2 scooters)
   for (const nr of BUDAI_NARROW_ROADS) {
     const len = nr.max - nr.min;
-    const mesh = new THREE.Mesh(
-      makeUvScaledPlane(nr.width, len, Math.max(1, Math.round(len / 12))),
-      narrowAlleyMat
-    );
-    mesh.rotation.x = -Math.PI / 2;
     if (nr.axis === 'ew') {
-      mesh.rotation.z = Math.PI / 2;
-      mesh.position.set((nr.min + nr.max) / 2, 0.036, nr.coord);
+      collectTransformedRoadPlane(
+        narrowAlleyGeos,
+        nr.width,
+        len,
+        Math.max(1, Math.round(len / 12)),
+        (nr.min + nr.max) / 2,
+        0.036,
+        nr.coord,
+        -Math.PI / 2,
+        Math.PI / 2
+      );
     } else {
-      mesh.position.set(nr.coord, 0.036, (nr.min + nr.max) / 2);
+      collectTransformedRoadPlane(
+        narrowAlleyGeos,
+        nr.width,
+        len,
+        Math.max(1, Math.round(len / 12)),
+        nr.coord,
+        0.036,
+        (nr.min + nr.max) / 2,
+        -Math.PI / 2,
+        0
+      );
     }
-    mesh.receiveShadow = true;
-    scene.add(mesh);
   }
+  flushMergedPlanes(narrowAlleyGeos, narrowAlleyMat);
 
-  // Hwy 61 Ground Single-Line Connector Roads ("一條線道路連接幹道")
+  // Hwy 61 Ground Single-Line Connector Roads ("一條線道路連接幹道") - merged with ramp surfaces later
   for (const conn of HWY61_CONNECTORS) {
     const len = conn.max - conn.min;
-    const mesh = new THREE.Mesh(
-      makeUvScaledPlane(conn.width, len, Math.max(1, Math.round(len / 14))),
-      rampLaneMat
-    );
-    mesh.rotation.x = -Math.PI / 2;
     if (conn.axis === 'ew') {
-      mesh.rotation.z = Math.PI / 2;
-      mesh.position.set((conn.min + conn.max) / 2, 0.064, conn.coord);
+      collectTransformedRoadPlane(
+        rampPlaneGeos,
+        conn.width,
+        len,
+        Math.max(1, Math.round(len / 14)),
+        (conn.min + conn.max) / 2,
+        0.064,
+        conn.coord,
+        -Math.PI / 2,
+        Math.PI / 2
+      );
     } else {
-      mesh.position.set(conn.coord, 0.064, (conn.min + conn.max) / 2);
+      collectTransformedRoadPlane(
+        rampPlaneGeos,
+        conn.width,
+        len,
+        Math.max(1, Math.round(len / 14)),
+        conn.coord,
+        0.064,
+        (conn.min + conn.max) / 2,
+        -Math.PI / 2,
+        0
+      );
     }
-    mesh.receiveShadow = true;
-    scene.add(mesh);
   }
 
-  // Intersections dynamically matching 2-lane, 4-lane, and Hwy 61 interchange junctions
+  // Intersections dynamically matching 2-lane, 4-lane, and Hwy 61 interchange junctions (1 InstancedMesh!)
   const validIntersections = getAllSignalIntersections();
-  for (const inter of validIntersections) {
-    const patch = new THREE.Mesh(
-      track(new THREE.PlaneGeometry(inter.w + 0.6, inter.d + 0.6)),
-      interMat
-    );
-    patch.rotation.x = -Math.PI / 2;
-    patch.position.set(inter.x, 0.072, inter.z);
-    patch.receiveShadow = true;
-    scene.add(patch);
+  if (validIntersections.length > 0) {
+    const patchUnitGeo = track(new THREE.PlaneGeometry(1, 1));
+    patchUnitGeo.rotateX(-Math.PI / 2);
+    const patchInst = new THREE.InstancedMesh(patchUnitGeo, interMat, validIntersections.length);
+    patchInst.receiveShadow = true;
+    validIntersections.forEach((inter, idx) => {
+      _planeDummy.position.set(inter.x, 0.072, inter.z);
+      _planeDummy.rotation.set(0, 0, 0);
+      _planeDummy.scale.set(inter.w + 0.6, 1, inter.d + 0.6);
+      _planeDummy.updateMatrix();
+      patchInst.setMatrixAt(idx, _planeDummy.matrix);
+    });
+    patchInst.instanceMatrix.needsUpdate = true;
+    patchInst.computeBoundingSphere();
+    scene.add(patchInst);
   }
 
   // Divided 4-lane inner-lane yellow '禁行機車' pavement markings right after intersections (路口後面)
@@ -1108,33 +1240,21 @@ export function buildBudaiWorld(
 
   const sharedUnitBoxGeo = track(new THREE.BoxGeometry(1, 1, 1));
 
-  // Small Rural Stream Road Crossing Bridges (shared unitBoxGeo saves geometry memory)
+  // Small Rural Stream Road Crossing Bridges (batched via StaticBoxBatcher)
   for (const st of BUDAI_SMALL_STREAMS) {
     for (const span of ROAD_SPANS) {
       if (span.axis === 'ns' && st.axis === 'ew' && span.min <= st.minZ && span.max >= st.maxZ && span.coord >= st.minX && span.coord <= st.maxX) {
         const brLen = st.maxZ - st.minZ + 6;
-        const deck = new THREE.Mesh(sharedUnitBoxGeo, quayMat);
-        deck.scale.set(span.width + 1.0, 0.42, brLen);
-        deck.position.set(span.coord, 0.15, (st.minZ + st.maxZ) / 2);
-        const curbL = new THREE.Mesh(sharedUnitBoxGeo, quayMat);
-        curbL.scale.set(0.48, 0.92, brLen);
-        curbL.position.set(span.coord - span.width / 2 - 0.35, 0.56, (st.minZ + st.maxZ) / 2);
-        const curbR = new THREE.Mesh(sharedUnitBoxGeo, quayMat);
-        curbR.scale.set(0.48, 0.92, brLen);
-        curbR.position.set(span.coord + span.width / 2 + 0.35, 0.56, (st.minZ + st.maxZ) / 2);
-        scene.add(deck, curbL, curbR);
+        const cz = (st.minZ + st.maxZ) / 2;
+        pushStaticBox(quayMat, span.width + 1.0, 0.42, brLen, span.coord, 0.15, cz);
+        pushStaticBox(quayMat, 0.48, 0.92, brLen, span.coord - span.width / 2 - 0.35, 0.56, cz);
+        pushStaticBox(quayMat, 0.48, 0.92, brLen, span.coord + span.width / 2 + 0.35, 0.56, cz);
       } else if (span.axis === 'ew' && st.axis === 'ns' && span.min <= st.minX && span.max >= st.maxX && span.coord >= st.minZ && span.coord <= st.maxZ) {
         const brLen = st.maxX - st.minX + 6;
-        const deck = new THREE.Mesh(sharedUnitBoxGeo, quayMat);
-        deck.scale.set(brLen, 0.42, span.width + 1.0);
-        deck.position.set((st.minX + st.maxX) / 2, 0.15, span.coord);
-        const curbN = new THREE.Mesh(sharedUnitBoxGeo, quayMat);
-        curbN.scale.set(brLen, 0.92, 0.48);
-        curbN.position.set((st.minX + st.maxX) / 2, 0.56, span.coord - span.width / 2 - 0.35);
-        const curbS = new THREE.Mesh(sharedUnitBoxGeo, quayMat);
-        curbS.scale.set(brLen, 0.92, 0.48);
-        curbS.position.set((st.minX + st.maxX) / 2, 0.56, span.coord + span.width / 2 + 0.35);
-        scene.add(deck, curbN, curbS);
+        const cx = (st.minX + st.maxX) / 2;
+        pushStaticBox(quayMat, brLen, 0.42, span.width + 1.0, cx, 0.15, span.coord);
+        pushStaticBox(quayMat, brLen, 0.92, 0.48, cx, 0.56, span.coord - span.width / 2 - 0.35);
+        pushStaticBox(quayMat, brLen, 0.92, 0.48, cx, 0.56, span.coord + span.width / 2 + 0.35);
       }
     }
   }
@@ -1750,35 +1870,102 @@ export function buildBudaiWorld(
   const lit4GreenGlowInst = new THREE.InstancedMesh(lit4GreenGlowGeo, greenGlowMat, count4);
   const countdown4Inst = new THREE.InstancedMesh(countdown4Geo, countdownMat, count4);
 
-  // Dark-green Taiwanese road-name plates mounted directly beside signal heads
+  // Dark-green Taiwanese road-name plates mounted directly beside signal heads (merged into 1 InstancedMesh via dynamic atlas)
   const signalRoadSignGeo = track(new THREE.BoxGeometry(2.15, 0.62, 0.12));
-  const signalRoadSignMatCache = new Map<string, THREE.MeshStandardMaterial>();
-  const getSignalSignMat = (roadLabel: string, crossLabel: string) => {
-    const key = `${roadLabel}|${crossLabel}`;
-    let m = signalRoadSignMatCache.get(key);
-    if (!m) {
-      const tex = track(createSignalRoadSignTexture(roadLabel, crossLabel, maxAnisotropy));
-      m = track(
-        new THREE.MeshStandardMaterial({
-          map: tex,
-          emissiveMap: tex,
-          emissive: 0xffffff,
-          emissiveIntensity: 0.25,
-          roughness: 0.4,
-        })
-      );
-      signEmissiveMats.push(m);
-      signalRoadSignMatCache.set(key, m);
+  const uniqueSignKeyIndex = new Map<string, number>();
+  const uniqueSignEntries: Array<{ roadLabel: string; crossLabel: string }> = [];
+  signalArms.forEach((sa) => {
+    const key = `${sa.roadLabel}|${sa.crossLabel}`;
+    if (!uniqueSignKeyIndex.has(key)) {
+      uniqueSignKeyIndex.set(key, uniqueSignEntries.length);
+      uniqueSignEntries.push({ roadLabel: sa.roadLabel, crossLabel: sa.crossLabel });
     }
-    return m;
-  };
-  const roadSignBuckets = new Map<string, { mat: THREE.MeshStandardMaterial; matrices: THREE.Matrix4[] }>();
+  });
+
+  const rsAtlasCols = 8;
+  const rsAtlasRows = Math.max(1, Math.ceil(Math.max(1, uniqueSignEntries.length) / rsAtlasCols));
+  const rsCellW = 256;
+  const rsCellH = 72;
+  const rsAtlasCanvas = document.createElement('canvas');
+  rsAtlasCanvas.width = rsAtlasCols * rsCellW;
+  rsAtlasCanvas.height = rsAtlasRows * rsCellH;
+  const rsCtx = rsAtlasCanvas.getContext('2d')!;
+  rsCtx.fillStyle = '#065f46';
+  rsCtx.fillRect(0, 0, rsAtlasCanvas.width, rsAtlasCanvas.height);
+
+  uniqueSignEntries.forEach((entry, tileIdx) => {
+    const col = tileIdx % rsAtlasCols;
+    const row = Math.floor(tileIdx / rsAtlasCols);
+    const ox = col * rsCellW;
+    const oy = row * rsCellH;
+
+    rsCtx.fillStyle = '#065f46';
+    rsCtx.fillRect(ox, oy, rsCellW, rsCellH);
+    rsCtx.strokeStyle = '#ecfdf5';
+    rsCtx.lineWidth = 3;
+    rsCtx.strokeRect(ox + 4, oy + 4, rsCellW - 8, rsCellH - 8);
+
+    const label = entry.roadLabel.trim() || '布袋鎮街道';
+    const fontSize = label.length > 9 ? 20 : label.length > 7 ? 23 : 27;
+    rsCtx.fillStyle = '#ffffff';
+    rsCtx.font = `900 ${fontSize}px "Noto Sans TC", sans-serif`;
+    rsCtx.textAlign = 'center';
+    rsCtx.textBaseline = 'middle';
+    rsCtx.fillText(label, ox + rsCellW * 0.5, oy + 28, rsCellW - 22);
+
+    rsCtx.fillStyle = '#d1fae5';
+    rsCtx.font = 'bold 11px "Chakra Petch", "Noto Sans TC", sans-serif';
+    rsCtx.fillText(entry.crossLabel, ox + rsCellW * 0.5, oy + 54, rsCellW - 26);
+  });
+
+  const roadSignAtlasTex = track(new THREE.CanvasTexture(rsAtlasCanvas));
+  roadSignAtlasTex.colorSpace = THREE.SRGBColorSpace;
+  roadSignAtlasTex.anisotropy = Math.min(4, maxAnisotropy);
+  roadSignAtlasTex.needsUpdate = true;
+
+  const roadSignTileArr = new Float32Array(Math.max(1, signalArms.length));
+  const roadSignTileAttr = new THREE.InstancedBufferAttribute(roadSignTileArr, 1);
+  signalRoadSignGeo.setAttribute('aTileIdx', roadSignTileAttr);
+
+  const roadSignMat = track(
+    new THREE.ShaderMaterial({
+      uniforms: {
+        uMap: { value: roadSignAtlasTex },
+        uCols: { value: rsAtlasCols },
+        uRows: { value: rsAtlasRows },
+      },
+      vertexShader: `
+        attribute float aTileIdx;
+        uniform float uCols;
+        uniform float uRows;
+        varying vec2 vAtlasUv;
+        void main() {
+          float col = mod(aTileIdx, uCols);
+          float row = floor(aTileIdx / uCols);
+          vAtlasUv = vec2((col + uv.x) / uCols, (uRows - 1.0 - row + uv.y) / uRows);
+          gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform sampler2D uMap;
+        varying vec2 vAtlasUv;
+        void main() {
+          vec4 c = texture2D(uMap, vAtlasUv);
+          gl_FragColor = vec4(c.rgb * 1.08, 1.0);
+          #include <colorspace_fragment>
+        }
+      `,
+    })
+  );
+
   const mastIndexByKey = new Map<string, number>();
-  const mastCoords: Array<{ x: number; y: number; z: number }> = [];
+  const mastCoords: Array<{ x: number; y: number; z: number; headX: number; headZ: number }> = [];
   const arm3IndicesByMast: number[][] = [];
   const arm4IndicesByMast: number[][] = [];
   const pedIndicesByMast: number[][] = [];
-  const armRoadSignRefs: Array<{ mastIdx: number; signKey: string; idxInBucket: number; upright: THREE.Matrix4 }> = [];
+  const armRoadSignRefs: Array<{ mastIdx: number; instIdx: number; upright: THREE.Matrix4 }> = [];
+
+  const roadSignInst = new THREE.InstancedMesh(signalRoadSignGeo, roadSignMat, Math.max(1, signalArms.length));
 
   let mastCounter = 0;
   let arm3Counter = 0;
@@ -1787,7 +1974,7 @@ export function buildBudaiWorld(
     const mastKey = `${Math.round(sa.x * 10)},${Math.round(sa.z * 10)},${Math.round(sa.mastYOffset * 10)}`;
     if (sa.hasMast) {
       mastIndexByKey.set(mastKey, mastCounter);
-      mastCoords.push({ x: sa.x, y: sa.mastYOffset, z: sa.z });
+      mastCoords.push({ x: sa.x, y: sa.mastYOffset, z: sa.z, headX: sa.headX, headZ: sa.headZ });
       arm3IndicesByMast.push([]);
       arm4IndicesByMast.push([]);
       pedIndicesByMast.push([]);
@@ -1814,21 +2001,16 @@ export function buildBudaiWorld(
     }
 
     // Mount dark-green road sign facing oncoming drivers beside the signal housing
-    const signMat = getSignalSignMat(sa.roadLabel, sa.crossLabel);
     const signKey = `${sa.roadLabel}|${sa.crossLabel}`;
-    let bucket = roadSignBuckets.get(signKey);
-    if (!bucket) {
-      bucket = { mat: signMat, matrices: [] };
-      roadSignBuckets.set(signKey, bucket);
-    }
+    const tileIdx = uniqueSignKeyIndex.get(signKey) ?? 0;
+    roadSignTileAttr.setX(idx, tileIdx);
     dummy.position.set(sa.signX, sa.mastYOffset + 6.15, sa.signZ);
     dummy.rotation.set(0, sa.headRotY, 0);
     dummy.scale.set(sa.signScale, sa.signScale, 1);
     dummy.updateMatrix();
     const uprightSignMat = dummy.matrix.clone();
-    const idxInBucket = bucket.matrices.length;
-    bucket.matrices.push(uprightSignMat);
-    armRoadSignRefs.push({ mastIdx: ownerMastIdx, signKey, idxInBucket, upright: uprightSignMat });
+    roadSignInst.setMatrixAt(idx, uprightSignMat);
+    armRoadSignRefs.push({ mastIdx: ownerMastIdx, instIdx: idx, upright: uprightSignMat });
   });
 
   pedPostCoords.forEach((pt, idx) => {
@@ -1899,16 +2081,11 @@ export function buildBudaiWorld(
     dim4GreenSocketInst.setMatrixAt(i4, dummy.matrix);
   });
 
-  const roadSignInstByKey = new Map<string, THREE.InstancedMesh>();
-  roadSignBuckets.forEach((b, signKey) => {
-    const inst = new THREE.InstancedMesh(signalRoadSignGeo, b.mat, b.matrices.length);
-    b.matrices.forEach((mat, i) => inst.setMatrixAt(i, mat));
-    inst.frustumCulled = false;
-    inst.instanceMatrix.needsUpdate = true;
-    inst.computeBoundingSphere();
-    roadSignInstByKey.set(signKey, inst);
-    scene.add(inst);
-  });
+  roadSignInst.frustumCulled = false;
+  roadSignInst.instanceMatrix.needsUpdate = true;
+  roadSignTileAttr.needsUpdate = true;
+  roadSignInst.computeBoundingSphere();
+  scene.add(roadSignInst);
 
   const knockedArm3 = new Uint8Array(arms3.length);
   const knockedArm4 = new Uint8Array(arms4.length);
@@ -2187,19 +2364,20 @@ export function buildBudaiWorld(
   });
 
   mastCoords.forEach((mc, mIdx) => {
-    const parts: InstMatrixPart[] = [
+    const mastParts: InstMatrixPart[] = [
       { inst: sigMastInst, idx: mIdx, upright: readInstMat(sigMastInst, mIdx) },
       { inst: sigCollarInst, idx: mIdx, upright: readInstMat(sigCollarInst, mIdx) },
     ];
-    const dirtySet = new Set<THREE.InstancedMesh>([sigMastInst, sigCollarInst]);
+    const armParts: InstMatrixPart[] = [];
+    const dirtySet = new Set<THREE.InstancedMesh>([sigMastInst, sigCollarInst, roadSignInst]);
 
     for (const armIdx of armIndicesByMast[mIdx] ?? []) {
-      parts.push({ inst: sigArmInst, idx: armIdx, upright: readInstMat(sigArmInst, armIdx) });
+      armParts.push({ inst: sigArmInst, idx: armIdx, upright: readInstMat(sigArmInst, armIdx) });
       dirtySet.add(sigArmInst);
     }
     for (const i3 of arm3IndicesByMast[mIdx] ?? []) {
       for (const inst of [sigBox3Inst, sigTrim3Inst, sigFace3Inst, dim3RedSocketInst, dim3YellowSocketInst, dim3GreenSocketInst]) {
-        parts.push({ inst, idx: i3, upright: readInstMat(inst, i3) });
+        armParts.push({ inst, idx: i3, upright: readInstMat(inst, i3) });
         dirtySet.add(inst);
       }
     }
@@ -2213,20 +2391,16 @@ export function buildBudaiWorld(
         dim4ArrowSocketInst,
         dim4GreenSocketInst,
       ]) {
-        parts.push({ inst, idx: i4, upright: readInstMat(inst, i4) });
+        armParts.push({ inst, idx: i4, upright: readInstMat(inst, i4) });
         dirtySet.add(inst);
       }
     }
     for (const sr of signRefsByMast[mIdx] ?? []) {
-      const sInst = roadSignInstByKey.get(sr.signKey);
-      if (sInst) {
-        parts.push({ inst: sInst, idx: sr.idxInBucket, upright: sr.upright });
-        dirtySet.add(sInst);
-      }
+      armParts.push({ inst: roadSignInst, idx: sr.instIdx, upright: sr.upright });
     }
     for (const ip of pedIndicesByMast[mIdx] ?? []) {
       for (const inst of [pedBoxInst, pedFaceInst, pedRedSocketInst, pedGreenSocketInst]) {
-        parts.push({ inst, idx: ip, upright: readInstMat(inst, ip) });
+        mastParts.push({ inst, idx: ip, upright: readInstMat(inst, ip) });
         dirtySet.add(inst);
       }
     }
@@ -2241,7 +2415,15 @@ export function buildBudaiWorld(
       timer: 0,
       axisX: 1,
       axisZ: 0,
-      parts,
+      parts: [...mastParts, ...armParts],
+      mastParts,
+      armParts,
+      armJointX: mc.x,
+      armJointY: mc.y + 6.15,
+      armJointZ: mc.z,
+      debrisHeadX: mc.headX,
+      debrisHeadY: mc.y,
+      debrisHeadZ: mc.headZ,
       sigMastIdx: mIdx,
       dirtyInsts: Array.from(dirtySet),
     });
@@ -2444,34 +2626,16 @@ export function buildBudaiWorld(
     const midY = (y0 + y1) / 2;
     const midZ = (z0 + z1) / 2;
 
-    const seg = new THREE.Mesh(sharedUnitBoxGeo, bridgeDeckMat);
-    seg.scale.set(14.0, 0.55, segLen + 0.16);
-    seg.position.set(-210, midY - 0.27, midZ);
-    seg.rotation.x = -angle;
-    seg.receiveShadow = true;
-    seg.castShadow = true;
-    scene.add(seg);
-
+    pushStaticBox(bridgeDeckMat, 14.0, 0.55, segLen + 0.16, -210, midY - 0.27, midZ, -angle, 0, 0, true, false);
     [-6.78, 6.78].forEach((bx) => {
-      const barrier = new THREE.Mesh(sharedUnitBoxGeo, quayMat);
-      barrier.scale.set(0.44, 1.05, segLen + 0.18);
-      barrier.position.set(-210 + bx, midY + 0.52, midZ);
-      barrier.rotation.x = -angle;
-      scene.add(barrier);
+      pushStaticBox(quayMat, 0.44, 1.05, segLen + 0.18, -210 + bx, midY + 0.52, midZ, -angle);
     });
   }
   [-6.88, 6.88].forEach((bx) => {
     colliders.push({ minX: -210 + bx - 0.25, maxX: -210 + bx + 0.25, minZ: -82, maxZ: 226, minY: 0, maxY: 7.2 });
-    const cWall = new THREE.Mesh(sharedUnitBoxGeo, quayMat);
-    cWall.scale.set(0.44, 0.96, 244);
-    cWall.position.set(-210 + bx, 0.92, 104);
-    scene.add(cWall);
+    pushStaticBox(quayMat, 0.44, 0.96, 244, -210 + bx, 0.92, 104);
   });
-  const causeway = new THREE.Mesh(sharedUnitBoxGeo, bridgeDeckMat);
-  causeway.scale.set(14.2, 2.2, 244);
-  causeway.position.set(-210, -0.65, 104);
-  causeway.receiveShadow = true;
-  scene.add(causeway);
+  pushStaticBox(bridgeDeckMat, 14.2, 2.2, 244, -210, -0.65, 104, 0, 0, 0, true, false);
 
   const archCurve = new THREE.CatmullRomCurve3([
     new THREE.Vector3(0, 1.5, -28),
@@ -2503,19 +2667,9 @@ export function buildBudaiWorld(
       const midY = (y0 + y1) / 2;
       const midZ = (z0 + z1) / 2;
 
-      const seg = new THREE.Mesh(sharedUnitBoxGeo, bridgeDeckMat);
-      seg.scale.set(bw, 0.45, segLen + 0.16);
-      seg.position.set(bx, midY - 0.22, midZ);
-      seg.rotation.x = -angle;
-      seg.receiveShadow = true;
-      scene.add(seg);
-
+      pushStaticBox(bridgeDeckMat, bw, 0.45, segLen + 0.16, bx, midY - 0.22, midZ, -angle, 0, 0, true, false);
       [-(bw / 2 - 0.22), bw / 2 - 0.22].forEach((edgeX) => {
-        const wall = new THREE.Mesh(sharedUnitBoxGeo, quayMat);
-        wall.scale.set(0.42, 0.96, segLen + 0.18);
-        wall.position.set(bx + edgeX, midY + 0.48, midZ);
-        wall.rotation.x = -angle;
-        scene.add(wall);
+        pushStaticBox(quayMat, 0.42, 0.96, segLen + 0.18, bx + edgeX, midY + 0.48, midZ, -angle);
       });
     }
     [-(bw / 2 - 0.22), bw / 2 - 0.22].forEach((edgeX) => {
@@ -2536,29 +2690,16 @@ export function buildBudaiWorld(
     const midY = (y0 + y1) / 2;
     const midZ = (z0 + z1) / 2;
 
-    const seg = new THREE.Mesh(sharedUnitBoxGeo, bridgeDeckMat);
-    seg.scale.set(23.0, 0.78, segLen + 0.3);
-    seg.position.set(1056, midY - 0.34, midZ);
-    seg.rotation.x = -angle;
-    seg.receiveShadow = true;
-    scene.add(seg);
-
+    pushStaticBox(bridgeDeckMat, 23.0, 0.78, segLen + 0.3, 1056, midY - 0.34, midZ, -angle, 0, 0, true, false);
     [-11.25, 11.25].forEach((edgeX) => {
-      const barrier = new THREE.Mesh(sharedUnitBoxGeo, quayMat);
-      barrier.scale.set(0.5, 1.1, segLen + 0.32);
-      barrier.position.set(1056 + edgeX, midY + 0.55, midZ);
-      barrier.rotation.x = -angle;
-      scene.add(barrier);
+      pushStaticBox(quayMat, 0.5, 1.1, segLen + 0.32, 1056 + edgeX, midY + 0.55, midZ, -angle);
     });
   }
   [-11.25, 11.25].forEach((edgeX) => {
     colliders.push({ minX: 1056 + edgeX - 0.28, maxX: 1056 + edgeX + 0.28, minZ: 7390, maxZ: 8310, minY: 0, maxY: 8.8 });
   });
   for (let pz = 7460; pz <= 8240; pz += 78) {
-    const bPier = new THREE.Mesh(sharedUnitBoxGeo, quayMat);
-    bPier.scale.set(8.5, 7.6, 2.6);
-    bPier.position.set(1056, 1.8, pz);
-    scene.add(bPier);
+    pushStaticBox(quayMat, 8.5, 7.6, 2.6, 1056, 1.8, pz);
   }
 
   // --- 5. REAL-SCALE 17.6KM 台61線西濱快速公路 + SINGLE-LANE BOTH-SIDE N/S RAMPS ---
@@ -2632,9 +2773,7 @@ export function buildBudaiWorld(
     for (const [mLo, mHi] of [...mergeZones, [13200, 13200]]) {
       const segLen = mLo - curZ;
       if (segLen > 4) {
-        const rail = new THREE.Mesh(track(new THREE.BoxGeometry(0.65, 1.12, segLen)), railMat);
-        rail.position.set(railX, 12.06, (curZ + mLo) / 2);
-        scene.add(rail);
+        pushStaticBox(railMat, 0.65, 1.12, segLen, railX, 12.06, (curZ + mLo) / 2);
         colliders.push({
           minX: railX - 0.4,
           maxX: railX + 0.4,
@@ -2694,19 +2833,19 @@ export function buildBudaiWorld(
     scene.add(inst);
   });
 
-  // Instanced Highway Dual-Arm Streetlights (1 truck + 1 sedan height = 4.5m, white-gray pole, white-red base reflector)
+  // Instanced Highway Dual-Arm Streetlights (5x car height = 7.50m, white-gray pole, white-red base reflector)
   const hwyLampZ: number[] = [];
   for (let lz = -4360; lz <= 13140; lz += 88) {
     hwyLampZ.push(lz);
   }
-  const hwyPoleGeo = track(new THREE.CylinderGeometry(0.1, 0.16, 4.5, 8));
-  hwyPoleGeo.translate(0, 2.25, 0);
-  const hwyCollarGeo = track(new THREE.CylinderGeometry(0.145, 0.172, 1.45, 10));
-  hwyCollarGeo.translate(0, 0.725, 0);
-  const hwyArmGeo = track(new THREE.BoxGeometry(6.2, 0.16, 0.18));
-  hwyArmGeo.translate(0, 4.5, 0);
+  const hwyPoleGeo = track(new THREE.CylinderGeometry(0.11, 0.18, STREETLAMP_HEIGHT_M, 8));
+  hwyPoleGeo.translate(0, STREETLAMP_HEIGHT_M * 0.5, 0);
+  const hwyCollarGeo = track(new THREE.CylinderGeometry(0.155, 0.186, 1.55, 10));
+  hwyCollarGeo.translate(0, 0.775, 0);
+  const hwyArmGeo = track(new THREE.BoxGeometry(6.4, 0.16, 0.18));
+  hwyArmGeo.translate(0, STREETLAMP_HEIGHT_M, 0);
   const hwyBulbGeo = track(new THREE.BoxGeometry(1.15, 0.18, 0.38));
-  hwyBulbGeo.translate(0, 4.37, 0);
+  hwyBulbGeo.translate(0, STREETLAMP_HEIGHT_M - 0.13, 0);
   const hwyLampGlow = track(
     new THREE.MeshStandardMaterial({ color: 0xfffbeb, emissive: 0xfde68a, emissiveIntensity: 0.48 })
   );
@@ -2836,52 +2975,49 @@ export function buildBudaiWorld(
     const rampHyp = Math.hypot(rampLen, HWY61_DECK_Y);
     const rampMidZ = (r.zGround + r.zDeck) / 2;
 
-    const rampDeck = new THREE.Mesh(sharedUnitBoxGeo, hwy61DeckMat);
-    rampDeck.scale.set(HWY61_RAMP_WIDTH + 0.6, 0.72, rampHyp);
-    rampDeck.position.set(r.x, HWY61_DECK_Y * 0.5 - 0.34, rampMidZ);
-    rampDeck.rotation.x = rampAngle;
-    rampDeck.receiveShadow = true;
-
-    const rampSurf = new THREE.Mesh(makeUvScaledPlane(HWY61_RAMP_WIDTH, rampHyp, 7), rampLaneMat);
-    rampSurf.rotation.x = -Math.PI / 2 + rampAngle;
-    rampSurf.position.set(r.x, HWY61_DECK_Y * 0.5 + 0.05, rampMidZ);
-    rampSurf.receiveShadow = true;
+    pushStaticBox(hwy61DeckMat, HWY61_RAMP_WIDTH + 0.6, 0.72, rampHyp, r.x, HWY61_DECK_Y * 0.5 - 0.34, rampMidZ, rampAngle, 0, 0, true, false);
+    collectTransformedRoadPlane(
+      rampPlaneGeos,
+      HWY61_RAMP_WIDTH,
+      rampHyp,
+      7,
+      r.x,
+      HWY61_DECK_Y * 0.5 + 0.05,
+      rampMidZ,
+      -Math.PI / 2 + rampAngle,
+      0
+    );
 
     // Guardrails on BOTH left & right edges of the inclined ramp + ramp edge colliders
     [-1, 1].forEach((sideSign) => {
       const gx = r.x + sideSign * (HWY61_RAMP_WIDTH / 2 + 0.16);
-      const rail = new THREE.Mesh(sharedUnitBoxGeo, railMat);
-      rail.scale.set(0.32, 0.88, rampHyp);
-      rail.position.set(gx, HWY61_DECK_Y * 0.5 + 0.44, rampMidZ);
-      rail.rotation.x = rampAngle;
-      scene.add(rail);
+      pushStaticBox(railMat, 0.32, 0.88, rampHyp, gx, HWY61_DECK_Y * 0.5 + 0.44, rampMidZ, rampAngle);
     });
 
     // Elevated Single-Lane Merge Deck flush alongside Hwy 61 mainline edge + outer guardrail
     const mergeLen = Math.abs(r.zMergeEnd - r.zDeck);
     const mergeMidZ = (r.zDeck + r.zMergeEnd) / 2;
-    const mergeDeck = new THREE.Mesh(sharedUnitBoxGeo, hwy61DeckMat);
-    mergeDeck.scale.set(HWY61_RAMP_WIDTH + 0.6, 1.35, mergeLen);
-    mergeDeck.position.set(r.x, 10.82, mergeMidZ);
-    mergeDeck.receiveShadow = true;
+    pushStaticBox(hwy61DeckMat, HWY61_RAMP_WIDTH + 0.6, 1.35, mergeLen, r.x, 10.82, mergeMidZ, 0, 0, 0, true, false);
 
     const outerSign = r.side === 'west' ? -1 : 1;
-    const mergeGuardrail = new THREE.Mesh(sharedUnitBoxGeo, railMat);
-    mergeGuardrail.scale.set(0.4, 1.05, mergeLen);
-    mergeGuardrail.position.set(r.x + outerSign * (HWY61_RAMP_WIDTH / 2 + 0.18), 12.02, mergeMidZ);
+    pushStaticBox(railMat, 0.4, 1.05, mergeLen, r.x + outerSign * (HWY61_RAMP_WIDTH / 2 + 0.18), 12.02, mergeMidZ);
 
-    const mergeSurf = new THREE.Mesh(makeUvScaledPlane(HWY61_RAMP_WIDTH, mergeLen, 5), rampLaneMat);
-    mergeSurf.rotation.x = -Math.PI / 2;
-    mergeSurf.position.set(r.x, 11.54, mergeMidZ);
-    mergeSurf.receiveShadow = true;
+    collectTransformedRoadPlane(rampPlaneGeos, HWY61_RAMP_WIDTH, mergeLen, 5, r.x, 11.54, mergeMidZ, -Math.PI / 2, 0);
 
     // Ground mouth connector strip tying directly onto the E-W crossroad
-    const apron = new THREE.Mesh(makeUvScaledPlane(HWY61_RAMP_WIDTH, 16, 1), rampLaneMat);
-    apron.rotation.x = -Math.PI / 2;
-    apron.position.set(r.x, 0.064, r.zGround + (r.direction === 'north' ? 6 : -6));
-
-    scene.add(rampDeck, rampSurf, mergeDeck, mergeGuardrail, mergeSurf, apron);
+    collectTransformedRoadPlane(
+      rampPlaneGeos,
+      HWY61_RAMP_WIDTH,
+      16,
+      1,
+      r.x,
+      0.064,
+      r.zGround + (r.direction === 'north' ? 6 : -6),
+      -Math.PI / 2,
+      0
+    );
   });
+  flushMergedPlanes(rampPlaneGeos, rampLaneMat);
 
   // One concise ramp sign per side at each interchange
   HWY61_INTERCHANGES.forEach((ic) => {
@@ -2907,6 +3043,9 @@ export function buildBudaiWorld(
     colliders,
     interiorZones,
     interiorActions,
+    interiorCullGroups,
+    townHouseBatcher,
+    actionRingBatch,
     signEmissiveMats,
     streetLampGlowMats,
     facadeMaterials,
@@ -3108,14 +3247,22 @@ export function buildBudaiWorld(
   const tankMat = track(
     new THREE.MeshStandardMaterial({ map: steelWhiteTex, roughness: 0.42, metalness: 0.3, envMapIntensity: 0.5 })
   );
-  [[-1220, 420], [-1252, 420], [-1284, 420]].forEach(([tx, tz]) => {
-    const tank = new THREE.Mesh(track(new THREE.CylinderGeometry(11, 11, 13, 18)), tankMat);
-    tank.position.set(tx, 6.5, tz);
-    tank.castShadow = true;
-    scene.add(tank);
+  const tankGeo = track(new THREE.CylinderGeometry(11, 11, 13, 18));
+  const tankCoords: Array<[number, number]> = [[-1220, 420], [-1252, 420], [-1284, 420]];
+  const tankInst = new THREE.InstancedMesh(tankGeo, tankMat, tankCoords.length);
+  tankInst.castShadow = !isMobileProfile;
+  tankCoords.forEach(([tx, tz], ti) => {
+    dummy.position.set(tx, 6.5, tz);
+    dummy.rotation.set(0, 0, 0);
+    dummy.scale.set(1, 1, 1);
+    dummy.updateMatrix();
+    tankInst.setMatrixAt(ti, dummy.matrix);
     colliders.push({ minX: tx - 11, maxX: tx + 11, minZ: tz - 11, maxZ: tz + 11, maxY: 13.5 });
     buildingFootprints.push({ x: tx, z: tz, w: 22, d: 22, color: '#cbd5e1' });
   });
+  tankInst.instanceMatrix.needsUpdate = true;
+  tankInst.computeBoundingSphere();
+  scene.add(tankInst);
 
   const containerColors = [0xdc2626, 0x0284c7, 0x0f766e, 0xd97706, 0x334155];
   const containerMats = containerColors.map((col) =>
@@ -3136,13 +3283,7 @@ export function buildBudaiWorld(
     [-1685, 415, 0], [-1685, 424, 0], [-1685, 415, 2.8],
   ];
   containerCoords.forEach(([cx, cz, cy], idx) => {
-    const cMesh = new THREE.Mesh(
-      track(new THREE.BoxGeometry(14, 2.8, 3.8)),
-      containerMats[idx % containerMats.length]
-    );
-    cMesh.position.set(cx, cy + 1.4, cz);
-    cMesh.castShadow = true;
-    scene.add(cMesh);
+    pushStaticBox(containerMats[idx % containerMats.length], 14, 2.8, 3.8, cx, cy + 1.4, cz, 0, 0, 0, false, !isMobileProfile);
     if (cy === 0) {
       colliders.push({ minX: cx - 7, maxX: cx + 7, minZ: cz - 1.9, maxZ: cz + 1.9, maxY: 6.0 });
       buildingFootprints.push({ x: cx, z: cz, w: 14, d: 3.8, color: '#475569' });
@@ -3153,13 +3294,9 @@ export function buildBudaiWorld(
     new THREE.MeshStandardMaterial({ map: steelOrangeTex, roughness: 0.48, metalness: 0.46 })
   );
   [-1720, -1800].forEach((cx) => {
-    const pL = new THREE.Mesh(track(new THREE.BoxGeometry(1.5, 20, 1.5)), craneMat);
-    pL.position.set(cx, 10, 265);
-    const pR = pL.clone();
-    pR.position.set(cx, 10, 277);
-    const boom = new THREE.Mesh(track(new THREE.BoxGeometry(30, 1.5, 14)), craneMat);
-    boom.position.set(cx - 8, 19.5, 271);
-    scene.add(pL, pR, boom);
+    pushStaticBox(craneMat, 1.5, 20, 1.5, cx, 10, 265);
+    pushStaticBox(craneMat, 1.5, 20, 1.5, cx, 10, 277);
+    pushStaticBox(craneMat, 30, 1.5, 14, cx - 8, 19.5, 271);
   });
 
   const portShedWallMat = track(
@@ -3180,12 +3317,8 @@ export function buildBudaiWorld(
     })
   );
   [[-1565, 420, 36, 18], [-1635, 420, 32, 18]].forEach(([wx, wz, ww, wd]) => {
-    const body = new THREE.Mesh(track(new THREE.BoxGeometry(ww, 7.2, wd)), portShedWallMat);
-    body.position.set(wx, 3.6, wz);
-    body.castShadow = true;
-    const roof = new THREE.Mesh(track(new THREE.BoxGeometry(ww + 1.2, 0.7, wd + 1.2)), portShedRoofMat);
-    roof.position.set(wx, 7.5, wz);
-    scene.add(body, roof);
+    pushStaticBox(portShedWallMat, ww, 7.2, wd, wx, 3.6, wz, 0, 0, 0, false, !isMobileProfile);
+    pushStaticBox(portShedRoofMat, ww + 1.2, 0.7, wd + 1.2, wx, 7.5, wz);
     colliders.push({ minX: wx - ww / 2, maxX: wx + ww / 2, minZ: wz - wd / 2, maxZ: wz + wd / 2, maxY: 8.0 });
     buildingFootprints.push({ x: wx, z: wz, w: ww, d: wd, color: '#38bdf8' });
   });
@@ -3200,9 +3333,7 @@ export function buildBudaiWorld(
     })
   );
   [-335, -360, -385].forEach((mx) => {
-    const fingerPier = new THREE.Mesh(track(new THREE.BoxGeometry(3.2, 0.38, 17)), dockWoodMat);
-    fingerPier.position.set(mx, -0.45, -71.5);
-    scene.add(fingerPier);
+    pushStaticBox(dockWoodMat, 3.2, 0.38, 17, mx, -0.45, -71.5);
   });
 
   // Moored Harbor Boats & Penghu Ferries
@@ -3229,11 +3360,20 @@ export function buildBudaiWorld(
   boats.push({ mesh: ferry1, baseY: -1.05, phase: 0.5 }, { mesh: ferry2, baseY: -1.05, phase: 2.1 });
 
   const bollardMat = track(new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.55, metalness: 0.35 }));
-  for (let bz = -16; bz <= 190; bz += 20) {
-    const bollard = new THREE.Mesh(track(new THREE.CylinderGeometry(0.18, 0.24, 0.65, 8)), bollardMat);
-    bollard.position.set(-141.0, 0.6, bz);
-    scene.add(bollard);
-  }
+  const bollardGeo = track(new THREE.CylinderGeometry(0.18, 0.24, 0.65, 8));
+  const bollardZList: number[] = [];
+  for (let bz = -16; bz <= 190; bz += 20) bollardZList.push(bz);
+  const bollardInst = new THREE.InstancedMesh(bollardGeo, bollardMat, bollardZList.length);
+  bollardZList.forEach((bz, bi) => {
+    dummy.position.set(-141.0, 0.6, bz);
+    dummy.rotation.set(0, 0, 0);
+    dummy.scale.set(1, 1, 1);
+    dummy.updateMatrix();
+    bollardInst.setMatrixAt(bi, dummy.matrix);
+  });
+  bollardInst.instanceMatrix.needsUpdate = true;
+  bollardInst.computeBoundingSphere();
+  scene.add(bollardInst);
   const buoyRedMat = track(new THREE.MeshStandardMaterial({ color: 0xef4444, emissive: 0xef4444, emissiveIntensity: 1.4 }));
   const buoyGreenMat = track(new THREE.MeshStandardMaterial({ color: 0x22c55e, emissive: 0x22c55e, emissiveIntensity: 1.4 }));
   signEmissiveMats.push(buoyRedMat, buoyGreenMat);
@@ -3432,9 +3572,15 @@ export function buildBudaiWorld(
   const flagPoleGeo = track(new THREE.CylinderGeometry(0.08, 0.13, 8.6, 8));
   const flagClothMat = track(new THREE.MeshStandardMaterial({ color: 0x1e3a8a, roughness: 0.7 }));
   const flagCantonMat = track(new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.7 }));
+  const flagRedGeo = track(new THREE.BoxGeometry(1.65, 1.05, 0.05));
+  const flagBlueGeo = track(new THREE.BoxGeometry(0.75, 0.52, 0.06));
 
   const fencePostMatrices: THREE.Matrix4[] = [];
   const fenceRailMatrices: THREE.Matrix4[] = [];
+  const bbMatrices: THREE.Matrix4[] = [];
+  const deskMatrices: THREE.Matrix4[] = [];
+  const hoopMatrices: Array<{ pole: THREE.Matrix4; board: THREE.Matrix4; rim: THREE.Matrix4 }> = [];
+  const flagMatrices: Array<{ pole: THREE.Matrix4; red: THREE.Matrix4; blue: THREE.Matrix4 }> = [];
   const fDummy = new THREE.Object3D();
 
   BUDAI_SCHOOL_CAMPUSES.forEach((sc, scIdx) => {
@@ -3470,14 +3616,17 @@ export function buildBudaiWorld(
       sc.accentColor
     );
 
-    const bb = new THREE.Mesh(blackboardGeo, blackboardMat);
-    bb.position.set(sc.x, 2.2, hallZ - hallD / 2 + 0.6);
-    scene.add(bb);
+    fDummy.rotation.set(0, 0, 0);
+    fDummy.scale.set(1, 1, 1);
+    fDummy.position.set(sc.x, 2.2, hallZ - hallD / 2 + 0.6);
+    fDummy.updateMatrix();
+    bbMatrices.push(fDummy.matrix.clone());
+
     [-6, 0, 6].forEach((dx) => {
       [-1.5, 1.5].forEach((dz) => {
-        const desk = new THREE.Mesh(schoolDeskGeo, schoolDeskMat);
-        desk.position.set(sc.x + dx, 0.37, hallZ + dz);
-        scene.add(desk);
+        fDummy.position.set(sc.x + dx, 0.37, hallZ + dz);
+        fDummy.updateMatrix();
+        deskMatrices.push(fDummy.matrix.clone());
         colliders.push({
           minX: sc.x + dx - 0.72,
           maxX: sc.x + dx + 0.72,
@@ -3502,24 +3651,30 @@ export function buildBudaiWorld(
 
     if (!sc.hasTrack) {
       [-fieldW * 0.41, fieldW * 0.41].forEach((hx, sideIdx) => {
-        const pole = new THREE.Mesh(hoopPoleGeo, signalPoleMat);
-        pole.position.set(sc.x + hx, 1.8, fieldZ);
-        const board = new THREE.Mesh(hoopBoardGeo, hoopBoardMat);
         const dirSign = sideIdx === 0 ? 1 : -1;
-        board.position.set(sc.x + hx + dirSign * 0.55, 3.35, fieldZ);
-        const rim = new THREE.Mesh(hoopRimGeo, hoopRimMat);
-        rim.position.set(sc.x + hx + dirSign * 0.95, 3.05, fieldZ);
-        scene.add(pole, board, rim);
+        fDummy.position.set(sc.x + hx, 1.8, fieldZ);
+        fDummy.updateMatrix();
+        const poleM = fDummy.matrix.clone();
+        fDummy.position.set(sc.x + hx + dirSign * 0.55, 3.35, fieldZ);
+        fDummy.updateMatrix();
+        const boardM = fDummy.matrix.clone();
+        fDummy.position.set(sc.x + hx + dirSign * 0.95, 3.05, fieldZ);
+        fDummy.updateMatrix();
+        const rimM = fDummy.matrix.clone();
+        hoopMatrices.push({ pole: poleM, board: boardM, rim: rimM });
       });
     }
 
-    const fpole = new THREE.Mesh(flagPoleGeo, signalPoleMat);
-    fpole.position.set(sc.x - fieldW * 0.42, 4.3, hallZ + hallD / 2 + 1.8);
-    const fRed = new THREE.Mesh(track(new THREE.BoxGeometry(1.65, 1.05, 0.05)), flagCantonMat);
-    fRed.position.set(sc.x - fieldW * 0.42 + 0.9, 8.0, hallZ + hallD / 2 + 1.8);
-    const fBlue = new THREE.Mesh(track(new THREE.BoxGeometry(0.75, 0.52, 0.06)), flagClothMat);
-    fBlue.position.set(sc.x - fieldW * 0.42 + 0.46, 8.26, hallZ + hallD / 2 + 1.8);
-    scene.add(fpole, fRed, fBlue);
+    fDummy.position.set(sc.x - fieldW * 0.42, 4.3, hallZ + hallD / 2 + 1.8);
+    fDummy.updateMatrix();
+    const fpoleM = fDummy.matrix.clone();
+    fDummy.position.set(sc.x - fieldW * 0.42 + 0.9, 8.0, hallZ + hallD / 2 + 1.8);
+    fDummy.updateMatrix();
+    const fRedM = fDummy.matrix.clone();
+    fDummy.position.set(sc.x - fieldW * 0.42 + 0.46, 8.26, hallZ + hallD / 2 + 1.8);
+    fDummy.updateMatrix();
+    const fBlueM = fDummy.matrix.clone();
+    flagMatrices.push({ pole: fpoleM, red: fRedM, blue: fBlueM });
 
     const gateZ = sc.z + sc.d / 2;
     const gateSignTex = track(
@@ -3534,13 +3689,11 @@ export function buildBudaiWorld(
       })
     );
     signEmissiveMats.push(gateSignMat);
-    const gColL = new THREE.Mesh(track(new THREE.BoxGeometry(0.75, 3.8, 0.75)), quayMat);
-    gColL.position.set(sc.x - 4.4, 1.9, gateZ);
-    const gColR = gColL.clone();
-    gColR.position.set(sc.x + 4.4, 1.9, gateZ);
+    pushStaticBox(quayMat, 0.75, 3.8, 0.75, sc.x - 4.4, 1.9, gateZ);
+    pushStaticBox(quayMat, 0.75, 3.8, 0.75, sc.x + 4.4, 1.9, gateZ);
     const gBanner = new THREE.Mesh(track(new THREE.BoxGeometry(9.6, 1.25, 0.36)), gateSignMat);
     gBanner.position.set(sc.x, 4.2, gateZ);
-    scene.add(gColL, gColR, gBanner);
+    scene.add(gBanner);
 
     const hw = sc.w / 2;
     const hd = sc.d / 2;
@@ -3626,6 +3779,26 @@ export function buildBudaiWorld(
     fRailInst.instanceMatrix.needsUpdate = true;
     fRailInst.computeBoundingSphere();
     scene.add(fRailInst);
+  }
+  const flushSchoolInst = (geo: THREE.BufferGeometry, mat: THREE.Material, mats: THREE.Matrix4[]) => {
+    if (mats.length === 0) return;
+    const inst = new THREE.InstancedMesh(geo, mat, mats.length);
+    mats.forEach((m, i) => inst.setMatrixAt(i, m));
+    inst.instanceMatrix.needsUpdate = true;
+    inst.computeBoundingSphere();
+    scene.add(inst);
+  };
+  flushSchoolInst(blackboardGeo, blackboardMat, bbMatrices);
+  flushSchoolInst(schoolDeskGeo, schoolDeskMat, deskMatrices);
+  if (hoopMatrices.length > 0) {
+    flushSchoolInst(hoopPoleGeo, signalPoleMat, hoopMatrices.map((h) => h.pole));
+    flushSchoolInst(hoopBoardGeo, hoopBoardMat, hoopMatrices.map((h) => h.board));
+    flushSchoolInst(hoopRimGeo, hoopRimMat, hoopMatrices.map((h) => h.rim));
+  }
+  if (flagMatrices.length > 0) {
+    flushSchoolInst(flagPoleGeo, signalPoleMat, flagMatrices.map((f) => f.pole));
+    flushSchoolInst(flagRedGeo, flagCantonMat, flagMatrices.map((f) => f.red));
+    flushSchoolInst(flagBlueGeo, flagClothMat, flagMatrices.map((f) => f.blue));
   }
 
   // G. 海港塗裝修車廠 (525, 120)
@@ -4500,7 +4673,7 @@ export function buildBudaiWorld(
     colliders.push({ minX: ox - orad * 0.7, maxX: ox + orad * 0.7, minZ: oz - orad * 0.7, maxZ: oz + orad * 0.7, maxY: oh });
   });
 
-  // Aquaculture Fishponds & Solar Grids
+  // Aquaculture Fishponds & Solar Grids (Batched into 4 InstancedMeshes)
   const pondMat = track(
     new THREE.MeshPhysicalMaterial({ color: 0x115e59, roughness: 0.22, metalness: 0.05, clearcoat: 0.4, envMapIntensity: 0.65 })
   );
@@ -4511,33 +4684,73 @@ export function buildBudaiWorld(
 
   const pondDikeUnitGeo = track(new THREE.BoxGeometry(1, 0.3, 1));
   const pondWaterUnitGeo = track(new THREE.PlaneGeometry(1, 1));
+  pondWaterUnitGeo.rotateX(-Math.PI / 2);
   const pondWheelUnitGeo = track(new THREE.CylinderGeometry(1.0, 1.0, 3.2, 6));
   const pondSolarUnitGeo = track(new THREE.BoxGeometry(1, 0.2, 1));
 
-  BUDAI_FISHPONDS.forEach(([px, pz, pw, pd, hasSolar]) => {
-    const dike = new THREE.Mesh(pondDikeUnitGeo, dikeMat);
-    dike.scale.set(pw + 8, 1, pd + 8);
-    dike.position.set(px, 0.12, pz);
-    const water = new THREE.Mesh(pondWaterUnitGeo, pondMat);
-    water.rotation.x = -Math.PI / 2;
-    water.scale.set(pw, pd, 1);
-    water.position.set(px, 0.3, pz);
-    scene.add(dike, water);
+  const pondCount = Math.max(1, BUDAI_FISHPONDS.length);
+  const pondDikeInst = new THREE.InstancedMesh(pondDikeUnitGeo, dikeMat, pondCount);
+  const pondWaterInst = new THREE.InstancedMesh(pondWaterUnitGeo, pondMat, pondCount);
+  const pondWheelInst = new THREE.InstancedMesh(pondWheelUnitGeo, paddleMat, pondCount);
+  const solarPonds = BUDAI_FISHPONDS.filter(([, , , , hasSolar]) => hasSolar);
+  const pondSolarInst =
+    solarPonds.length > 0 ? new THREE.InstancedMesh(pondSolarUnitGeo, solarMat, solarPonds.length) : null;
 
-    const wheel = new THREE.Mesh(pondWheelUnitGeo, paddleMat);
-    wheel.rotation.z = Math.PI / 2;
-    wheel.position.set(px, 0.45, pz);
-    scene.add(wheel);
-    paddleWheels.push(wheel);
+  const pondWheelSpecs: Array<{ x: number; y: number; z: number; phase: number }> = [];
+  let solarIdx = 0;
+  BUDAI_FISHPONDS.forEach(([px, pz, pw, pd, hasSolar], idx) => {
+    dummy.position.set(px, 0.12, pz);
+    dummy.rotation.set(0, 0, 0);
+    dummy.scale.set(pw + 8, 1, pd + 8);
+    dummy.updateMatrix();
+    pondDikeInst.setMatrixAt(idx, dummy.matrix);
 
-    if (hasSolar) {
-      const panel = new THREE.Mesh(pondSolarUnitGeo, solarMat);
-      panel.scale.set(pw * 0.72, 1, pd * 0.22);
-      panel.position.set(px, 2.8, pz - pd * 0.28);
-      panel.rotation.x = 0.24;
-      scene.add(panel);
+    dummy.position.set(px, 0.3, pz);
+    dummy.rotation.set(0, 0, 0);
+    dummy.scale.set(pw, 1, pd);
+    dummy.updateMatrix();
+    pondWaterInst.setMatrixAt(idx, dummy.matrix);
+
+    dummy.position.set(px, 0.45, pz);
+    dummy.rotation.set(0, 0, Math.PI / 2);
+    dummy.scale.set(1, 1, 1);
+    dummy.updateMatrix();
+    pondWheelInst.setMatrixAt(idx, dummy.matrix);
+    pondWheelSpecs.push({ x: px, y: 0.45, z: pz, phase: idx * 0.7 });
+
+    if (hasSolar && pondSolarInst) {
+      dummy.position.set(px, 2.8, pz - pd * 0.28);
+      dummy.rotation.set(0.24, 0, 0);
+      dummy.scale.set(pw * 0.72, 1, pd * 0.22);
+      dummy.updateMatrix();
+      pondSolarInst.setMatrixAt(solarIdx++, dummy.matrix);
     }
   });
+  [pondDikeInst, pondWaterInst, pondWheelInst, pondSolarInst].forEach((inst) => {
+    if (!inst) return;
+    inst.instanceMatrix.needsUpdate = true;
+    inst.computeBoundingSphere();
+    scene.add(inst);
+  });
+
+  const _pwDummy = new THREE.Object3D();
+  const updatePaddleWheels = (time: number, px: number, pz: number) => {
+    saltWheel.rotation.x = time * 4.5;
+    let dirty = false;
+    for (let i = 0; i < pondWheelSpecs.length; i++) {
+      const w = pondWheelSpecs[i];
+      if (Math.abs(w.x - px) > 190 || Math.abs(w.z - pz) > 190) continue;
+      _pwDummy.position.set(w.x, w.y, w.z);
+      _pwDummy.rotation.set(time * 4.5 + w.phase, 0, Math.PI / 2);
+      _pwDummy.scale.set(1, 1, 1);
+      _pwDummy.updateMatrix();
+      pondWheelInst.setMatrixAt(i, _pwDummy.matrix);
+      dirty = true;
+    }
+    if (dirty) {
+      pondWheelInst.instanceMatrix.needsUpdate = true;
+    }
+  };
 
   // Taipower High-Voltage Pylons
   const pylonMat = track(
@@ -4756,8 +4969,8 @@ export function buildBudaiWorld(
     const bCrownGeo = track(createRealisticBanyanCanopyGeometry());
     const bTrunkInst = new THREE.InstancedMesh(bTrunkGeo, trunkMat, banyanTrees.length);
     const bCrownInst = new THREE.InstancedMesh(bCrownGeo, crownMat, banyanTrees.length);
-    bTrunkInst.castShadow = !isMobileProfile;
-    bCrownInst.castShadow = !isMobileProfile;
+    bTrunkInst.castShadow = false;
+    bCrownInst.castShadow = false;
     banyanTrees.forEach((t, idx) => {
       const scale = 0.88 + ((idx * 17) % 30) * 0.012;
       dummy.position.set(t.x, 0, t.z);
@@ -4782,7 +4995,7 @@ export function buildBudaiWorld(
     const pCrownGeo = track(createPalmCrownGeometry());
     const pTrunkInst = new THREE.InstancedMesh(pTrunkGeo, trunkMat, palmTrees.length);
     const pCrownInst = new THREE.InstancedMesh(pCrownGeo, crownMat, palmTrees.length);
-    pCrownInst.castShadow = !isMobileProfile;
+    pCrownInst.castShadow = false;
     palmTrees.forEach((t, idx) => {
       const scale = 0.9 + ((idx * 13) % 24) * 0.012;
       dummy.position.set(t.x, 0, t.z);
@@ -4985,7 +5198,7 @@ export function buildBudaiWorld(
     lampSpecs.push({ x: -210 + 7.1, y: by, z: bz, rotY: 0 });
     lampSpecs.push({ x: -210 - 7.1, y: by, z: bz, rotY: Math.PI });
   }
-  // Extra ramp streetlamps on Hwy 61 ramps
+  // Extra ramp streetlamps on Hwy 61 ramps & interchange junction corners (5x car height = 7.50m)
   for (const r of HWY61_RAMPS) {
     const midZ = (r.zGround + r.zDeck) * 0.5;
     const by = HWY61_DECK_Y * 0.5;
@@ -4997,19 +5210,38 @@ export function buildBudaiWorld(
       rotY: outerSign > 0 ? 0 : Math.PI,
     });
   }
+  for (const ic of HWY61_INTERCHANGES) {
+    const crossHalf = ic.id === 'salt' ? 6.5 : 11.5;
+    // Four corners flanking Hwy 61 interchange ramp junctions
+    [
+      { x: HWY61_X - HWY61_RAMP_OFFSET - 4.8, z: ic.zCross - crossHalf - 2.2, rotY: 0 },
+      { x: HWY61_X - HWY61_RAMP_OFFSET - 4.8, z: ic.zCross + crossHalf + 2.2, rotY: 0 },
+      { x: HWY61_X + HWY61_RAMP_OFFSET + 4.8, z: ic.zCross - crossHalf - 2.2, rotY: Math.PI },
+      { x: HWY61_X + HWY61_RAMP_OFFSET + 4.8, z: ic.zCross + crossHalf + 2.2, rotY: Math.PI },
+      // Approach lamps illuminating E-W crossroad mouths & barriers
+      { x: HWY61_X - 42, z: ic.zCross + crossHalf + 1.4, rotY: -Math.PI / 2 },
+      { x: HWY61_X - 42, z: ic.zCross - crossHalf - 1.4, rotY: Math.PI / 2 },
+      { x: HWY61_X + 42, z: ic.zCross + crossHalf + 1.4, rotY: -Math.PI / 2 },
+      { x: HWY61_X + 42, z: ic.zCross - crossHalf - 1.4, rotY: Math.PI / 2 },
+    ].forEach((pt) => {
+      if (!isWaterPure(pt.x, pt.z)) {
+        lampSpecs.push({ x: pt.x, y: 0, z: pt.z, rotY: pt.rotY });
+      }
+    });
+  }
 
-  // Streetlight height = 1 truck + 1 sedan height (4.50m), white-gray pole color, white-red base reflector collar
-  const poleGeo = track(new THREE.CylinderGeometry(0.085, 0.14, 4.5, 8));
-  poleGeo.translate(0, 2.25, 0);
-  const lampCollarGeo = track(new THREE.CylinderGeometry(0.132, 0.15, 0.95, 10));
-  lampCollarGeo.translate(0, 0.475, 0);
-  const poleArmGeo = track(new THREE.CylinderGeometry(0.055, 0.075, 1.85, 8));
+  // Streetlight height = 5x car height (7.50m = STREETLAMP_HEIGHT_M), white-gray pole color, white-red base reflector collar
+  const poleGeo = track(new THREE.CylinderGeometry(0.1, 0.165, STREETLAMP_HEIGHT_M, 8));
+  poleGeo.translate(0, STREETLAMP_HEIGHT_M * 0.5, 0);
+  const lampCollarGeo = track(new THREE.CylinderGeometry(0.155, 0.175, 1.15, 10));
+  lampCollarGeo.translate(0, 0.575, 0);
+  const poleArmGeo = track(new THREE.CylinderGeometry(0.06, 0.085, 2.25, 8));
   poleArmGeo.rotateZ(Math.PI / 2 - 0.2);
-  poleArmGeo.translate(-0.85, 4.59, 0);
-  const headGeo = track(new THREE.BoxGeometry(0.95, 0.18, 0.42));
-  headGeo.translate(-1.68, 4.73, 0);
-  const bulbGeo = track(new THREE.BoxGeometry(0.75, 0.09, 0.3));
-  bulbGeo.translate(-1.68, 4.63, 0);
+  poleArmGeo.translate(-1.05, STREETLAMP_HEIGHT_M + 0.12, 0);
+  const headGeo = track(new THREE.BoxGeometry(1.05, 0.2, 0.46));
+  headGeo.translate(-2.02, STREETLAMP_HEIGHT_M + 0.3, 0);
+  const bulbGeo = track(new THREE.BoxGeometry(0.84, 0.1, 0.34));
+  bulbGeo.translate(-2.02, STREETLAMP_HEIGHT_M + 0.19, 0);
 
   const bulbMat = track(
     new THREE.MeshStandardMaterial({ color: 0xfffbeb, emissive: 0xf59e0b, emissiveIntensity: 0 })
@@ -5033,11 +5265,11 @@ export function buildBudaiWorld(
       depthWrite: false,
     })
   );
-  const lampPoolGeo = track(new THREE.PlaneGeometry(14.5, 14.5));
+  const lampPoolGeo = track(new THREE.PlaneGeometry(17.0, 17.0));
   lampPoolGeo.rotateX(-Math.PI / 2);
   const lampPoolInst = new THREE.InstancedMesh(lampPoolGeo, lampGroundGlowMat, Math.max(1, lampSpecs.length));
 
-  const lampConeGeo = track(new THREE.ConeGeometry(3.9, 4.5, 12, 1, true));
+  const lampConeGeo = track(new THREE.ConeGeometry(4.8, STREETLAMP_HEIGHT_M, 12, 1, true));
   const lampConeMat = track(
     new THREE.MeshBasicMaterial({
       color: 0xffe4a0,
@@ -5065,10 +5297,10 @@ export function buildBudaiWorld(
 
     const cosR = Math.cos(ls.rotY);
     const sinR = Math.sin(ls.rotY);
-    const lx = ls.x - cosR * 1.68;
-    const lz = ls.z + sinR * 1.68;
+    const lx = ls.x - cosR * 2.02;
+    const lz = ls.z + sinR * 2.02;
     const headIdx = lampHeadPositions.length;
-    lampHeadPositions.push({ x: lx, y: ls.y + 4.5, z: lz, off: false });
+    lampHeadPositions.push({ x: lx, y: ls.y + STREETLAMP_HEIGHT_M, z: lz, off: false });
 
     dummy.position.set(lx, ls.y + 0.095, lz);
     dummy.rotation.set(0, 0, 0);
@@ -5077,7 +5309,7 @@ export function buildBudaiWorld(
     const poolUp = dummy.matrix.clone();
     lampPoolInst.setMatrixAt(idx, poolUp);
 
-    dummy.position.set(lx, ls.y + 2.3, lz);
+    dummy.position.set(lx, ls.y + STREETLAMP_HEIGHT_M * 0.5, lz);
     dummy.rotation.set(0, 0, 0);
     dummy.scale.set(1, 1, 1);
     dummy.updateMatrix();
@@ -5111,7 +5343,7 @@ export function buildBudaiWorld(
   });
   hwyLampZ.forEach((lz, i) => {
     const headIdx = lampHeadPositions.length;
-    lampHeadPositions.push({ x: HWY61_X, y: HWY61_DECK_Y + 4.35, z: lz, off: false });
+    lampHeadPositions.push({ x: HWY61_X, y: HWY61_DECK_Y + STREETLAMP_HEIGHT_M - 0.15, z: lz, off: false });
     if (knockTargets[hwyBaseIdx + i]) {
       knockTargets[hwyBaseIdx + i].lampHeadIdx = headIdx;
     }
@@ -5260,12 +5492,59 @@ export function buildBudaiWorld(
     }
   });
 
-  // Safety traffic cones & concrete Jersey barriers at ramp noses, garage & pier edges
+  // Safety traffic cones & concrete Jersey barriers at ramp noses, interchange junctions, garage & pier edges
   HWY61_RAMPS.forEach((r) => {
     const outerSign = r.side === 'west' ? -1 : 1;
     coneSpots.push([r.x + outerSign * (HWY61_RAMP_WIDTH / 2 + 0.5), r.zGround]);
     coneSpots.push([r.x - outerSign * (HWY61_RAMP_WIDTH / 2 + 0.5), r.zGround]);
     barrierSpots.push([r.x + outerSign * (HWY61_RAMP_WIDTH / 2 + 0.6), r.zGround + (r.direction === 'north' ? -3 : 3), 0]);
+  });
+  // Interchange underpass & gore Concrete Jersey Barriers (水泥柵欄) shielding ramp mouths & crossroad shoulders
+  HWY61_INTERCHANGES.forEach((ic) => {
+    const crossHalf = ic.id === 'salt' ? 6.6 : 11.6;
+    for (const sideZ of [-1, 1] as const) {
+      const zShoulder = ic.zCross + sideZ * (crossHalf + 1.2);
+      // Channelizing Jersey barrier rows between the two Hwy 61 ramps under the viaduct
+      for (const bx of [HWY61_X - 11.2, HWY61_X - 8.2, HWY61_X - 5.2, HWY61_X + 5.2, HWY61_X + 8.2, HWY61_X + 11.2]) {
+        barrierSpots.push([bx, zShoulder, 0]);
+        colliders.push({
+          minX: bx - 1.25,
+          maxX: bx + 1.25,
+          minZ: zShoulder - 0.35,
+          maxZ: zShoulder + 0.35,
+          minY: 0,
+          maxY: 1.05,
+        });
+      }
+      // Gore divider barriers separating mainline viaduct zone from ramp noses
+      for (const gx of [HWY61_X - 13.8, HWY61_X + 13.8]) {
+        for (const dz of [4.2, 7.2, 10.2]) {
+          const bz = ic.zCross + sideZ * (crossHalf + dz);
+          barrierSpots.push([gx, bz, Math.PI / 2]);
+          colliders.push({
+            minX: gx - 0.35,
+            maxX: gx + 0.35,
+            minZ: bz - 1.25,
+            maxZ: bz + 1.25,
+            minY: 0,
+            maxY: 1.05,
+          });
+        }
+      }
+      // Outer ramp shoulder barriers
+      for (const ox of [HWY61_X - HWY61_RAMP_OFFSET - 4.1, HWY61_X + HWY61_RAMP_OFFSET + 4.1]) {
+        const bz = ic.zCross + sideZ * (crossHalf + 4.5);
+        barrierSpots.push([ox, bz, Math.PI / 2]);
+        colliders.push({
+          minX: ox - 0.35,
+          maxX: ox + 0.35,
+          minZ: bz - 1.25,
+          maxZ: bz + 1.25,
+          minY: 0,
+          maxY: 1.05,
+        });
+      }
+    }
   });
   [
     [517, 114], [517, 126], [533, 114], [533, 126],
@@ -5667,8 +5946,8 @@ export function buildBudaiWorld(
     });
   });
 
-  // 10B) Taiwanese Roadside Traffic Sign Poles (道路標誌：限速50 / 當心行人 / 停車再開，撞擊後倒下並於6秒後恢復)
-  const makeRoadsideSignTex = (kind: 'limit50' | 'ped' | 'stop') => {
+  // 10B) Taiwanese Roadside Traffic Sign Poles (道路標誌：限速50 / 停車再開 / 兩段式左轉；移除行人標誌)
+  const makeRoadsideSignTex = (kind: 'limit50' | 'stop' | 'two_stage_left') => {
     const cv = document.createElement('canvas');
     cv.width = 128;
     cv.height = 128;
@@ -5687,21 +5966,40 @@ export function buildBudaiWorld(
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText('50', 64, 67);
-    } else if (kind === 'ped') {
-      ctx.save();
-      ctx.translate(64, 64);
-      ctx.rotate(Math.PI / 4);
-      ctx.fillStyle = '#facc15';
-      ctx.fillRect(-42, -42, 84, 84);
+    } else if (kind === 'two_stage_left') {
+      // Blue circular Taiwanese 機車兩段式左轉 sign
+      ctx.fillStyle = '#0369a1';
+      ctx.beginPath();
+      ctx.arc(64, 64, 58, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.lineWidth = 5;
+      ctx.strokeStyle = '#ffffff';
+      ctx.stroke();
+      // Right-then-up-left two-stage hook arrows
+      ctx.strokeStyle = '#ffffff';
       ctx.lineWidth = 7;
-      ctx.strokeStyle = '#0f172a';
-      ctx.strokeRect(-42, -42, 84, 84);
-      ctx.restore();
-      ctx.fillStyle = '#0f172a';
-      ctx.font = 'bold 34px sans-serif';
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      ctx.moveTo(40, 88);
+      ctx.lineTo(86, 88);
+      ctx.lineTo(86, 42);
+      ctx.lineTo(50, 42);
+      ctx.stroke();
+      // Arrowhead pointing left
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.moveTo(36, 42);
+      ctx.lineTo(54, 31);
+      ctx.lineTo(54, 53);
+      ctx.closePath();
+      ctx.fill();
+      // Scooter dot + concise label
+      ctx.fillStyle = '#fde047';
+      ctx.font = 'bold 20px "Noto Sans TC", sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText('行人', 64, 66);
+      ctx.fillText('兩段左轉', 64, 66);
     } else {
       ctx.fillStyle = '#dc2626';
       ctx.beginPath();
@@ -5728,7 +6026,7 @@ export function buildBudaiWorld(
     tex.colorSpace = THREE.SRGBColorSpace;
     return tex;
   };
-  const trafficSignSpots: Array<{ x: number; z: number; rotY: number; kind: 'limit50' | 'ped' | 'stop' }> = [];
+  const trafficSignSpots: Array<{ x: number; z: number; rotY: number; kind: 'limit50' | 'stop' | 'two_stage_left' }> = [];
   let tsSeed = 0;
   for (const span of ROAD_SPANS) {
     const isRural = span.max - span.min > 1800;
@@ -5740,7 +6038,6 @@ export function buildBudaiWorld(
       const sx = span.axis === 'ns' ? span.coord + side * edgeOff : pos;
       const sz = span.axis === 'ns' ? pos : span.coord + side * edgeOff;
       if (!isPropClear(sx, sz, 0.5)) continue;
-      // Avoid overlapping nearby streetlamp positions
       if (lampSpecs.some((ls) => Math.hypot(ls.x - sx, ls.z - sz) < 6)) continue;
       const rotY =
         span.axis === 'ns'
@@ -5750,10 +6047,187 @@ export function buildBudaiWorld(
           : side > 0
             ? -Math.PI / 2
             : Math.PI / 2;
-      const kinds: Array<'limit50' | 'ped' | 'stop'> = ['limit50', 'ped', 'stop'];
-      trafficSignSpots.push({ x: sx, z: sz, rotY, kind: kinds[tsSeed % 3] });
+      // Former 'ped' signs converted to 'limit50'
+      const kind: 'limit50' | 'stop' = tsSeed % 3 === 2 ? 'stop' : 'limit50';
+      trafficSignSpots.push({ x: sx, z: sz, rotY, kind });
     }
   }
+
+  // Helper checking whether a leg exists at an intersection
+  const hasRoadLeg = (ix: number, iz: number, axis: 'ns' | 'ew', dir: -1 | 1): boolean => {
+    const probeX = axis === 'ns' ? ix : ix + dir * 20;
+    const probeZ = axis === 'ew' ? iz : iz + dir * 20;
+    if (isWaterAt(probeX, probeZ)) return false;
+    for (const span of ROAD_SPANS) {
+      if (span.axis !== axis) continue;
+      if (axis === 'ns' && Math.abs(span.coord - ix) < 3 && probeZ >= span.min && probeZ <= span.max) return true;
+      if (axis === 'ew' && Math.abs(span.coord - iz) < 3 && probeX >= span.min && probeX <= span.max) return true;
+    }
+    return false;
+  };
+
+  // Add 兩段式左轉 signs upstream of intersection stop lines & collect crosswalk 停止線 + 機車停等區
+  const stopLineMatrices: THREE.Matrix4[] = [];
+  const scooterBoxMatrices: THREE.Matrix4[] = [];
+  validIntersections.forEach((inter) => {
+    const nsHalf = inter.nsLanes === 4 ? ROAD_WIDTH_4LANE * 0.5 : ROAD_WIDTH_2LANE * 0.5;
+    const ewHalf = inter.ewLanes === 4 ? ROAD_WIDTH_4LANE * 0.5 : ROAD_WIDTH_2LANE * 0.5;
+    const nsApproachW = inter.nsLanes === 4 ? ROAD_WIDTH_4LANE * 0.5 - MEDIAN_WIDTH * 0.5 - 0.35 : ROAD_WIDTH_2LANE * 0.5 - 0.35;
+    const ewApproachW = inter.ewLanes === 4 ? ROAD_WIDTH_4LANE * 0.5 - MEDIAN_WIDTH * 0.5 - 0.35 : ROAD_WIDTH_2LANE * 0.5 - 0.35;
+    const nsCenterOff = inter.nsLanes === 4 ? MEDIAN_WIDTH * 0.5 + nsApproachW * 0.5 : nsApproachW * 0.5;
+    const ewCenterOff = inter.ewLanes === 4 ? MEDIAN_WIDTH * 0.5 + ewApproachW * 0.5 : ewApproachW * 0.5;
+
+    // 4 intersection approach legs:
+    // +Z (Northbound right lane +X facing -Z -> crosswalk at inter.z + inter.d/2)
+    // -Z (Southbound right lane -X facing +Z -> crosswalk at inter.z - inter.d/2)
+    // -X (Eastbound right lane +Z facing +X -> crosswalk at inter.x - inter.w/2)
+    // +X (Westbound right lane -Z facing -X -> crosswalk at inter.x + inter.w/2)
+    const approaches: Array<{
+      legAxis: 'ns' | 'ew';
+      legDir: -1 | 1;
+      bx: number;
+      bz: number;
+      sx: number;
+      sz: number;
+      boxRotY: number;
+      approachW: number;
+      signX: number;
+      signZ: number;
+      signRotY: number;
+    }> = [
+      {
+        legAxis: 'ns',
+        legDir: 1,
+        bx: inter.x + nsCenterOff,
+        bz: inter.z + inter.d * 0.5 + 3.0,
+        sx: inter.x + nsCenterOff,
+        sz: inter.z + inter.d * 0.5 + 1.0,
+        boxRotY: 0,
+        approachW: nsApproachW,
+        signX: inter.x + nsHalf + 1.15,
+        signZ: inter.z + inter.d * 0.5 + 8.5,
+        signRotY: 0,
+      },
+      {
+        legAxis: 'ns',
+        legDir: -1,
+        bx: inter.x - nsCenterOff,
+        bz: inter.z - inter.d * 0.5 - 3.0,
+        sx: inter.x - nsCenterOff,
+        sz: inter.z - inter.d * 0.5 - 1.0,
+        boxRotY: Math.PI,
+        approachW: nsApproachW,
+        signX: inter.x - nsHalf - 1.15,
+        signZ: inter.z - inter.d * 0.5 - 8.5,
+        signRotY: Math.PI,
+      },
+      {
+        legAxis: 'ew',
+        legDir: -1,
+        bx: inter.x - inter.w * 0.5 - 3.0,
+        bz: inter.z + ewCenterOff,
+        sx: inter.x - inter.w * 0.5 - 1.0,
+        sz: inter.z + ewCenterOff,
+        boxRotY: Math.PI / 2,
+        approachW: ewApproachW,
+        signX: inter.x - inter.w * 0.5 - 8.5,
+        signZ: inter.z + ewHalf + 1.15,
+        signRotY: -Math.PI / 2,
+      },
+      {
+        legAxis: 'ew',
+        legDir: 1,
+        bx: inter.x + inter.w * 0.5 + 3.0,
+        bz: inter.z - ewCenterOff,
+        sx: inter.x + inter.w * 0.5 + 1.0,
+        sz: inter.z - ewCenterOff,
+        boxRotY: -Math.PI / 2,
+        approachW: ewApproachW,
+        signX: inter.x + inter.w * 0.5 + 8.5,
+        signZ: inter.z - ewHalf - 1.15,
+        signRotY: Math.PI / 2,
+      },
+    ];
+
+    approaches.forEach((ap) => {
+      if (!hasRoadLeg(inter.x, inter.z, ap.legAxis, ap.legDir)) return;
+      // White Stop Line (停止線) right before crosswalk + rear bound of Scooter Waiting Box
+      dummy.position.set(ap.sx, 0.074, ap.sz);
+      dummy.rotation.set(0, ap.boxRotY, 0);
+      dummy.scale.set(ap.approachW, 1, 1);
+      dummy.updateMatrix();
+      stopLineMatrices.push(dummy.matrix.clone());
+
+      // Scooter Waiting Area Box (機車停等區) right behind crosswalk
+      dummy.position.set(ap.bx, 0.075, ap.bz);
+      dummy.rotation.set(0, ap.boxRotY, 0);
+      dummy.scale.set(ap.approachW - 0.35, 1, 3.2);
+      dummy.updateMatrix();
+      scooterBoxMatrices.push(dummy.matrix.clone());
+
+      // Two-Stage Left Turn (兩段式左轉) sign upstream before intersection
+      if (!inter.isInterchange && !isWaterAt(ap.signX, ap.signZ) && Math.abs(ap.signX - HWY61_X) > 25) {
+        trafficSignSpots.push({ x: ap.signX, z: ap.signZ, rotY: ap.signRotY, kind: 'two_stage_left' });
+      }
+    });
+  });
+
+  // Render Stop Lines & Scooter Waiting Boxes in 2 instanced draw calls
+  if (stopLineMatrices.length > 0) {
+    const slGeo = track(new THREE.PlaneGeometry(1, 0.44));
+    slGeo.rotateX(-Math.PI / 2);
+    const slMat = track(
+      new THREE.MeshBasicMaterial({
+        color: 0xf8fafc,
+        polygonOffset: true,
+        polygonOffsetFactor: -4,
+        polygonOffsetUnits: -4,
+      })
+    );
+    const slInst = new THREE.InstancedMesh(slGeo, slMat, stopLineMatrices.length);
+    stopLineMatrices.forEach((m, i) => slInst.setMatrixAt(i, m));
+    slInst.instanceMatrix.needsUpdate = true;
+    slInst.computeBoundingSphere();
+    scene.add(slInst);
+  }
+  if (scooterBoxMatrices.length > 0) {
+    const sbCv = document.createElement('canvas');
+    sbCv.width = 256;
+    sbCv.height = 128;
+    const sbCtx = sbCv.getContext('2d')!;
+    sbCtx.clearRect(0, 0, 256, 128);
+    sbCtx.strokeStyle = '#f8fafc';
+    sbCtx.lineWidth = 10;
+    sbCtx.strokeRect(8, 8, 240, 112);
+    sbCtx.fillStyle = 'rgba(248,250,252,0.12)';
+    sbCtx.fillRect(14, 14, 228, 100);
+    sbCtx.fillStyle = '#f8fafc';
+    sbCtx.font = 'bold 34px "Noto Sans TC", sans-serif';
+    sbCtx.textAlign = 'center';
+    sbCtx.textBaseline = 'middle';
+    sbCtx.fillText('機車停等區', 128, 66);
+    const sbTex = track(new THREE.CanvasTexture(sbCv));
+    sbTex.colorSpace = THREE.SRGBColorSpace;
+    sbTex.anisotropy = Math.min(4, maxAnisotropy);
+    const sbGeo = track(new THREE.PlaneGeometry(1, 1));
+    sbGeo.rotateX(-Math.PI / 2);
+    const sbMat = track(
+      new THREE.MeshBasicMaterial({
+        map: sbTex,
+        transparent: true,
+        alphaTest: 0.08,
+        polygonOffset: true,
+        polygonOffsetFactor: -4,
+        polygonOffsetUnits: -4,
+      })
+    );
+    const sbInst = new THREE.InstancedMesh(sbGeo, sbMat, scooterBoxMatrices.length);
+    scooterBoxMatrices.forEach((m, i) => sbInst.setMatrixAt(i, m));
+    sbInst.instanceMatrix.needsUpdate = true;
+    sbInst.computeBoundingSphere();
+    scene.add(sbInst);
+  }
+
   if (trafficSignSpots.length > 0) {
     const rsPostGeo = track(new THREE.CylinderGeometry(0.055, 0.068, 2.75, 8));
     rsPostGeo.translate(0, 1.375, 0);
@@ -5776,17 +6250,17 @@ export function buildBudaiWorld(
       ),
       Math.max(1, trafficSignSpots.filter((s) => s.kind === 'limit50').length)
     );
-    const rsPedInst = new THREE.InstancedMesh(
+    const rsTwoStageInst = new THREE.InstancedMesh(
       rsPlateGeo,
       track(
         new THREE.MeshStandardMaterial({
-          map: makeRoadsideSignTex('ped'),
+          map: makeRoadsideSignTex('two_stage_left'),
           roughness: 0.4,
           transparent: true,
           alphaTest: 0.2,
         })
       ),
-      Math.max(1, trafficSignSpots.filter((s) => s.kind === 'ped').length)
+      Math.max(1, trafficSignSpots.filter((s) => s.kind === 'two_stage_left').length)
     );
     const rsStopInst = new THREE.InstancedMesh(
       rsPlateGeo,
@@ -5802,7 +6276,7 @@ export function buildBudaiWorld(
     );
 
     let iLim = 0;
-    let iPed = 0;
+    let iTwo = 0;
     let iStop = 0;
     trafficSignSpots.forEach((ts, idx) => {
       dummy.position.set(ts.x, 0, ts.z);
@@ -5818,9 +6292,9 @@ export function buildBudaiWorld(
       if (ts.kind === 'limit50') {
         plateInst = rsLimitInst;
         plateIdx = iLim++;
-      } else if (ts.kind === 'ped') {
-        plateInst = rsPedInst;
-        plateIdx = iPed++;
+      } else if (ts.kind === 'two_stage_left') {
+        plateInst = rsTwoStageInst;
+        plateIdx = iTwo++;
       } else {
         plateInst = rsStopInst;
         plateIdx = iStop++;
@@ -5846,7 +6320,7 @@ export function buildBudaiWorld(
       });
     });
 
-    [rsPostInst, rsCollarInst, rsLimitInst, rsPedInst, rsStopInst].forEach((inst) => {
+    [rsPostInst, rsCollarInst, rsLimitInst, rsTwoStageInst, rsStopInst].forEach((inst) => {
       inst.frustumCulled = false;
       inst.instanceMatrix.needsUpdate = true;
       inst.computeBoundingSphere();
@@ -5854,7 +6328,69 @@ export function buildBudaiWorld(
     });
   }
 
-  // Rigid-body tilt transform around ground base (x, y, z)
+  // Pre-allocated ground debris pool for >=100 km/h signal hits (燈箱 + 燈罩 + 三色燈鏡片散落地面)
+  const SIGNAL_DEBRIS_SLOTS = 18;
+  const debrisHousingGeo = track(new THREE.BoxGeometry(1.15, 0.42, 0.48));
+  const debrisVisorGeo = track(new THREE.BoxGeometry(0.42, 0.24, 0.32));
+  const debrisLensGeo = track(new THREE.CylinderGeometry(0.16, 0.16, 0.08, 10));
+  const debrisHousingInst = new THREE.InstancedMesh(debrisHousingGeo, signalHousingMat, SIGNAL_DEBRIS_SLOTS);
+  const debrisVisorInst = new THREE.InstancedMesh(debrisVisorGeo, signalTrimMat, SIGNAL_DEBRIS_SLOTS * 2);
+  const debrisRedInst = new THREE.InstancedMesh(debrisLensGeo, redLightMat, SIGNAL_DEBRIS_SLOTS);
+  const debrisYellowInst = new THREE.InstancedMesh(debrisLensGeo, yellowLightMat, SIGNAL_DEBRIS_SLOTS);
+  const debrisGreenInst = new THREE.InstancedMesh(debrisLensGeo, greenLightMat, SIGNAL_DEBRIS_SLOTS);
+  const debrisInsts = [debrisHousingInst, debrisVisorInst, debrisRedInst, debrisYellowInst, debrisGreenInst];
+  debrisInsts.forEach((inst) => {
+    inst.frustumCulled = false;
+    for (let i = 0; i < inst.count; i++) inst.setMatrixAt(i, _kdZeroMat);
+    inst.instanceMatrix.needsUpdate = true;
+    scene.add(inst);
+  });
+  let nextDebrisSlot = 0;
+
+  const setDebrisVisible = (slot: number, cx: number, cy: number, cz: number, dirX: number, dirZ: number, show: boolean) => {
+    if (!show) {
+      debrisHousingInst.setMatrixAt(slot, _kdZeroMat);
+      debrisVisorInst.setMatrixAt(slot * 2, _kdZeroMat);
+      debrisVisorInst.setMatrixAt(slot * 2 + 1, _kdZeroMat);
+      debrisRedInst.setMatrixAt(slot, _kdZeroMat);
+      debrisYellowInst.setMatrixAt(slot, _kdZeroMat);
+      debrisGreenInst.setMatrixAt(slot, _kdZeroMat);
+    } else {
+      dummy.position.set(cx + dirX * 1.4, cy + 0.21, cz + dirZ * 1.4);
+      dummy.rotation.set(0.28, slot * 0.7, 0.18);
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      debrisHousingInst.setMatrixAt(slot, dummy.matrix);
+
+      dummy.position.set(cx + dirX * 2.6 + 0.75, cy + 0.12, cz + dirZ * 2.6 - 0.55);
+      dummy.rotation.set(0.4, slot * 1.3 + 0.5, 0.9);
+      dummy.updateMatrix();
+      debrisVisorInst.setMatrixAt(slot * 2, dummy.matrix);
+
+      dummy.position.set(cx + dirX * 1.9 - 0.9, cy + 0.12, cz + dirZ * 1.9 + 0.85);
+      dummy.rotation.set(-0.35, slot * 1.9, 1.15);
+      dummy.updateMatrix();
+      debrisVisorInst.setMatrixAt(slot * 2 + 1, dummy.matrix);
+
+      dummy.position.set(cx + dirX * 3.1 - 0.4, cy + 0.05, cz + dirZ * 3.1 + 0.35);
+      dummy.rotation.set(0.08, 0.2, 0.05);
+      dummy.updateMatrix();
+      debrisRedInst.setMatrixAt(slot, dummy.matrix);
+
+      dummy.position.set(cx + dirX * 2.3 + 0.45, cy + 0.05, cz + dirZ * 2.3 + 1.15);
+      dummy.rotation.set(-0.06, 0.8, 0.04);
+      dummy.updateMatrix();
+      debrisYellowInst.setMatrixAt(slot, dummy.matrix);
+
+      dummy.position.set(cx + dirX * 3.4 + 0.8, cy + 0.05, cz + dirZ * 3.4 - 0.3);
+      dummy.rotation.set(0.05, 1.4, -0.07);
+      dummy.updateMatrix();
+      debrisGreenInst.setMatrixAt(slot, dummy.matrix);
+    }
+    debrisInsts.forEach((inst) => _kdDirtyInsts.add(inst));
+  };
+
+  // Rigid-body tilt transform around pivot point (bx, by, bz)
   const writeTiltedMatrix = (
     inst: THREE.InstancedMesh,
     idx: number,
@@ -5878,11 +6414,36 @@ export function buildBudaiWorld(
   };
 
   const applyTargetPose = (kt: KnockTarget, tilt: number) => {
-    for (const part of kt.parts) {
+    if (kt.highSpeedBroken && kt.mastParts && kt.armParts) {
       if (tilt <= 0.0001) {
-        part.inst.setMatrixAt(part.idx, part.upright);
+        for (const part of kt.mastParts) part.inst.setMatrixAt(part.idx, part.upright);
+        for (const part of kt.armParts) part.inst.setMatrixAt(part.idx, part.upright);
       } else {
-        writeTiltedMatrix(part.inst, part.idx, kt.x, kt.y, kt.z, kt.axisX, kt.axisZ, tilt, part.upright);
+        // Pole mast bends partially while the top cantilever joint snaps & drops down!
+        const mastTilt = Math.min(0.28, tilt * 0.2);
+        for (const part of kt.mastParts) {
+          writeTiltedMatrix(part.inst, part.idx, kt.x, kt.y, kt.z, kt.axisX, kt.axisZ, mastTilt, part.upright);
+        }
+        const jx = kt.armJointX ?? kt.x;
+        const jy = kt.armJointY ?? kt.y + 6.15;
+        const jz = kt.armJointZ ?? kt.z;
+        const armSnapAngle = Math.min(1.38, tilt * 1.05);
+        for (const part of kt.armParts) {
+          // Signal arm and road sign hang down from snapped joint; housing/visored head scattered on pavement
+          if (part.inst === sigArmInst || part.inst === roadSignInst) {
+            writeTiltedMatrix(part.inst, part.idx, jx, jy, jz, kt.axisX, kt.axisZ, armSnapAngle, part.upright);
+          } else {
+            part.inst.setMatrixAt(part.idx, _kdZeroMat);
+          }
+        }
+      }
+    } else {
+      for (const part of kt.parts) {
+        if (tilt <= 0.0001) {
+          part.inst.setMatrixAt(part.idx, part.upright);
+        } else {
+          writeTiltedMatrix(part.inst, part.idx, kt.x, kt.y, kt.z, kt.axisX, kt.axisZ, tilt, part.upright);
+        }
       }
     }
     for (const inst of kt.dirtyInsts) {
@@ -5914,10 +6475,12 @@ export function buildBudaiWorld(
     radius: number,
     velX: number,
     velZ: number
-  ): { hits: number; extinguishedLamp: boolean } => {
+  ): { hits: number; extinguishedLamp: boolean; highSpeedSignalBreak: boolean } => {
     let hits = 0;
     let extinguishedLamp = false;
+    let highSpeedSignalBreak = false;
     const vLen = Math.hypot(velX, velZ);
+    const speedKmh = vLen * 3.8;
     const vnx = vLen > 0.01 ? velX / vLen : 0;
     const vnz = vLen > 0.01 ? velZ / vLen : 0;
 
@@ -5960,6 +6523,30 @@ export function buildBudaiWorld(
       activeKnockIndices.add(i);
       hits++;
 
+      // >= 100 km/h impact on traffic signal mast: snap cantilever joint & scatter housing + visors + lenses on ground
+      if (kt.sigMastIdx !== undefined && speedKmh >= HIGH_SPEED_SIGNAL_BREAK_KMH && kt.armParts) {
+        kt.highSpeedBroken = true;
+        highSpeedSignalBreak = true;
+        const slot = nextDebrisSlot % SIGNAL_DEBRIS_SLOTS;
+        nextDebrisSlot++;
+        kt.debrisSlotStart = slot;
+        _kdDirtyInsts.clear();
+        setDebrisVisible(
+          slot,
+          kt.debrisHeadX ?? kt.x,
+          kt.debrisHeadY ?? kt.y,
+          kt.debrisHeadZ ?? kt.z,
+          dirX,
+          dirZ,
+          true
+        );
+        for (const inst of _kdDirtyInsts) {
+          inst.instanceMatrix.needsUpdate = true;
+        }
+      } else {
+        kt.highSpeedBroken = false;
+      }
+
       if (kt.lightOffParts) {
         for (const lp of kt.lightOffParts) {
           lp.inst.setMatrixAt(lp.idx, _kdZeroMat);
@@ -5978,7 +6565,7 @@ export function buildBudaiWorld(
         knockActions.extinguishPedPost(kt.pedPostIdx);
       }
     }
-    return { hits, extinguishedLamp };
+    return { hits, extinguishedLamp, highSpeedSignalBreak };
   };
 
   const updateKnockdowns = (dt: number, signalTime: number) => {
@@ -5997,7 +6584,12 @@ export function buildBudaiWorld(
         if (kt.groupObj) {
           kt.groupObj.userData.isKnocked = false;
         }
+        if (kt.debrisSlotStart !== undefined) {
+          setDebrisVisible(kt.debrisSlotStart, 0, 0, 0, 0, 1, false);
+          kt.debrisSlotStart = undefined;
+        }
         applyTargetPose(kt, 0);
+        kt.highSpeedBroken = false;
         if (kt.lightOffParts) {
           for (const lp of kt.lightOffParts) {
             lp.inst.setMatrixAt(lp.idx, lp.upright);
@@ -6021,7 +6613,7 @@ export function buildBudaiWorld(
 
       if (kt.state === 'falling') {
         kt.elapsedFall += dt;
-        const fallDur = 0.34;
+        const fallDur = kt.highSpeedBroken ? 0.24 : 0.34;
         const bounceDur = 0.14;
         let tilt: number;
         if (kt.elapsedFall < fallDur) {
@@ -6235,6 +6827,42 @@ export function buildBudaiWorld(
 
   BUDAI_BUILDING_FOOTPRINTS.splice(0, BUDAI_BUILDING_FOOTPRINTS.length, ...buildingFootprints);
 
+  // Flush batched townhouses, interior action rings & static structural boxes into InstancedMeshes
+  flushTownHouseBatcher(bCtx, townHouseCache, townHouseBatcher);
+  flushActionRings(bCtx);
+
+  if (staticBoxEntries.length > 0) {
+    const sbBuckets = new Map<
+      string,
+      { mat: THREE.Material; castShadow: boolean; receiveShadow: boolean; matrices: THREE.Matrix4[] }
+    >();
+    for (const entry of staticBoxEntries) {
+      const key = `${entry.mat.uuid}_${entry.castShadow ? 1 : 0}_${entry.receiveShadow ? 1 : 0}`;
+      let bucket = sbBuckets.get(key);
+      if (!bucket) {
+        bucket = {
+          mat: entry.mat,
+          castShadow: entry.castShadow,
+          receiveShadow: entry.receiveShadow,
+          matrices: [],
+        };
+        sbBuckets.set(key, bucket);
+      }
+      bucket.matrices.push(entry.matrix);
+    }
+    for (const b of sbBuckets.values()) {
+      const inst = track(new THREE.InstancedMesh(sharedUnitBoxGeo, b.mat, b.matrices.length));
+      for (let i = 0; i < b.matrices.length; i++) {
+        inst.setMatrixAt(i, b.matrices[i]);
+      }
+      inst.castShadow = b.castShadow;
+      inst.receiveShadow = b.receiveShadow;
+      inst.instanceMatrix.needsUpdate = true;
+      inst.computeBoundingSphere();
+      scene.add(inst);
+    }
+  }
+
   if (!isMobileProfile && !isSoftwareGl) {
     upgradeWorldMaterialsWithPolyHaven(
       {
@@ -6247,6 +6875,24 @@ export function buildBudaiWorld(
     );
   }
 
+  const dispose = () => {
+    for (let i = scene.children.length - 1; i >= 0; i--) {
+      const child = scene.children[i];
+      if (!initialSceneChildren.has(child)) {
+        scene.remove(child);
+      }
+    }
+    scene.traverse((obj) => {
+      if ((obj as THREE.InstancedMesh).isInstancedMesh) {
+        (obj as THREE.InstancedMesh).dispose();
+      }
+    });
+    for (const d of disposables) {
+      d.dispose();
+    }
+    disposables.length = 0;
+  };
+
   return {
     colliders,
     ramps,
@@ -6258,6 +6904,7 @@ export function buildBudaiWorld(
     paddleWheels,
     interiorZones,
     interiorActions,
+    interiorCullGroups,
     buildingFootprints,
     schoolCampuses: BUDAI_SCHOOL_CAMPUSES,
     studentSpawnSpecs,
@@ -6275,9 +6922,11 @@ export function buildBudaiWorld(
     isWaterAt,
     isShallowWadingAt,
     updateSignals,
+    updatePaddleWheels,
     checkVehicleKnockdown,
     updateKnockdowns,
     getDistrictAt,
+    dispose,
     sprayZone: { x: 525, z: 120, radius: 6.2 },
     fuelZone: { x: 1018, z: 58.5, radius: 5.5 },
     missionTriggers,

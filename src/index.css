@@ -48,3 +48,31 @@
     animation: none;
   }
 }
+
+@keyframes budai-rain-fall {
+  0% { background-position: 0 0, 12px -40px; }
+  100% { background-position: -18px 180px, -6px 140px; }
+}
+
+.budai-rain-overlay {
+  background-image:
+    radial-gradient(2.5px 4.5px at 22% 18%, rgba(224, 242, 254, 0.45), transparent 70%),
+    radial-gradient(2px 3.5px at 68% 42%, rgba(186, 230, 253, 0.38), transparent 70%),
+    radial-gradient(3px 5.5px at 44% 72%, rgba(224, 242, 254, 0.42), transparent 70%),
+    repeating-linear-gradient(
+      102deg,
+      transparent 0px,
+      transparent 28px,
+      rgba(186, 230, 253, 0.08) 29px,
+      transparent 30px
+    );
+  background-size: 160px 180px, 140px 180px, 190px 180px, 100% 100%;
+  animation: budai-rain-fall 0.85s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .budai-rain-overlay {
+    animation: none;
+  }
+}
+

@@ -103,6 +103,39 @@ export interface MinimapBlip {
   label?: string;
 }
 
+export interface GtaFeatureFlags {
+  /** 1. 交通車流 AI、路口轉彎與玩家讓行 */
+  trafficAi: boolean;
+  /** 2. 行人斑馬線停等、逃跑與雨夜撐傘行為 */
+  pedestrianLife: boolean;
+  /** 3. 通緝等級、警車追逐、路障與直升機 */
+  wantedPolice: boolean;
+  /** 4. 可重複任務（外送、計程車載客、貨運） */
+  missions: boolean;
+  /** 5. 分級車輛手感、濕地打滑、傾側與車損 */
+  vehicleHandling: boolean;
+  /** 6. 引擎轉速、警笛都卜勒與區域環境空間音訊 */
+  spatialAudio: boolean;
+  /** 7. 夜間光暈、濕路面反射與雨天水花/鏡頭雨痕 */
+  visualAtmosphere: boolean;
+}
+
+export interface PerfMetricsSnapshot {
+  avgFps: number;
+  low1PercentFps: number;
+  p95FrameMs: number;
+  updateMs: number;
+  renderMs: number;
+  trafficMs: number;
+  pedsMs: number;
+  streamerMs: number;
+  particlesMs: number;
+  drawCalls: number;
+  triangles: number;
+  geometries: number;
+  textures: number;
+}
+
 export interface MissionState {
   active: boolean;
   id:
@@ -114,6 +147,9 @@ export interface MissionState {
     | 'beimen_salt_run'
     | 'puppet_delivery'
     | 'sea_patrol'
+    | 'delivery_loop'
+    | 'taxi_fare'
+    | 'freight_haul'
     | null;
   title: string;
   objective: string;
@@ -122,6 +158,8 @@ export interface MissionState {
   targetZ: number;
   progress: number;
   total: number;
+  /** 可重複任務階段：接取或送達 */
+  missionStage?: 'pickup' | 'dropoff';
 }
 
 export interface StoryDialogue {
@@ -268,6 +306,9 @@ export interface HudSnapshot {
   toastMessage: string | null;
   isMuted: boolean;
   fps: number;
+  gtaFlags: GtaFeatureFlags;
+  perfMetrics: PerfMetricsSnapshot;
+  rainScreenIntensity: number;
   mpConnected: boolean;
   mpConnecting: boolean;
   mpClientId: string;

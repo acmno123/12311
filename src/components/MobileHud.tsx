@@ -32,6 +32,7 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
+import { RepeatableJobId } from '../game/gtaSystems';
 import { HudSnapshot, MobileInputState, WeatherState } from '../types/game';
 import { RadarMinimap } from './RadarMinimap';
 import { useWeatherDialogueLine } from '../hooks/useWeatherDialogueLine';
@@ -56,6 +57,8 @@ interface MobileHudProps {
   onOpenWorkshop: () => void;
   onOpenAaaShowcase: () => void;
   onQuickSave: () => void;
+  onStartJob: (id: RepeatableJobId) => void;
+  onCancelMission: () => void;
 }
 
 const WEATHER_ICON: Record<WeatherState, React.FC<{ className?: string }>> = {
@@ -93,6 +96,8 @@ export const MobileHud: React.FC<MobileHudProps> = ({
   onOpenWorkshop,
   onOpenAaaShowcase,
   onQuickSave,
+  onStartJob,
+  onCancelMission,
 }) => {
   const stickRef = useRef<HTMLDivElement | null>(null);
   const wheelRef = useRef<HTMLDivElement | null>(null);
@@ -385,8 +390,46 @@ export const MobileHud: React.FC<MobileHudProps> = ({
                 );
               })}
             </div>
+            {hud.gtaFlags.missions && (
+              <div className="mt-2 pt-2 border-t border-white/10">
+                {!hud.mission.active ? (
+                  <div className="grid grid-cols-3 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={runAndClose(() => onStartJob('delivery_loop'))}
+                      className="h-9 rounded-lg bg-amber-500/15 border border-amber-400/40 text-amber-200 text-[10px] font-bold active:scale-95"
+                    >
+                      外送快遞
+                    </button>
+                    <button
+                      type="button"
+                      onClick={runAndClose(() => onStartJob('taxi_fare'))}
+                      className="h-9 rounded-lg bg-sky-500/15 border border-sky-400/40 text-sky-200 text-[10px] font-bold active:scale-95"
+                    >
+                      計程車
+                    </button>
+                    <button
+                      type="button"
+                      onClick={runAndClose(() => onStartJob('freight_haul'))}
+                      className="h-9 rounded-lg bg-emerald-500/15 border border-emerald-400/40 text-emerald-200 text-[10px] font-bold active:scale-95"
+                    >
+                      貨運運輸
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={runAndClose(onCancelMission)}
+                    className="w-full h-8 rounded-lg bg-rose-500/15 border border-rose-400/40 text-rose-200 text-[10px] font-bold active:scale-95"
+                  >
+                    放棄目前任務 ({hud.mission.title})
+                  </button>
+                )}
+              </div>
+            )}
             <div className="mt-2 flex items-center justify-between text-[10px] text-slate-400 font-mono-num px-1">
               <span>{hud.fps} FPS</span>
+              <span>DC {hud.perfMetrics.drawCalls}</span>
               <span>畫質 {Math.round(hud.renderScale * 100)}%</span>
               <span>{hud.protagonist === 'ahhai' ? '阿海' : '小嵐'}</span>
             </div>

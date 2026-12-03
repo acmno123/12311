@@ -54,7 +54,148 @@ export interface InteriorActionZone {
     | 'salt_sell'
     | 'house_rest'
     | 'fishing';
-  ringMesh: THREE.Mesh;
+  ringMesh?: THREE.Mesh | null;
+}
+
+export interface InteriorCullGroup {
+  group: THREE.Group;
+  x: number;
+  z: number;
+  maxDist: number;
+}
+
+export interface BatchMatrixEntry {
+  mat: THREE.Material;
+  castShadow: boolean;
+  receiveShadow: boolean;
+  matrix: THREE.Matrix4;
+}
+
+export interface TownHouseBatcher {
+  boxEntries: BatchMatrixEntry[];
+  tankMatrices: THREE.Matrix4[];
+  pushBox: (
+    mat: THREE.Material,
+    sx: number,
+    sy: number,
+    sz: number,
+    wx: number,
+    wy: number,
+    wz: number,
+    castShadow?: boolean,
+    receiveShadow?: boolean,
+    rotZ?: number
+  ) => void;
+  pushTank: (wx: number, wy: number, wz: number) => void;
+}
+
+export interface ActionRingBatchEntry {
+  x: number;
+  z: number;
+  color: number;
+}
+
+export function createTownHouseBatcher(): TownHouseBatcher {
+  const boxEntries: BatchMatrixEntry[] = [];
+  const tankMatrices: THREE.Matrix4[] = [];
+  const tmpPos = new THREE.Vector3();
+  const tmpQuat = new THREE.Quaternion();
+  const tmpEuler = new THREE.Euler();
+  const tmpScale = new THREE.Vector3();
+  return {
+    boxEntries,
+    tankMatrices,
+    pushBox(mat, sx, sy, sz, wx, wy, wz, castShadow = false, receiveShadow = false, rotZ = 0) {
+      const m = new THREE.Matrix4();
+      tmpPos.set(wx, wy, wz);
+      if (rotZ !== 0) {
+        tmpEuler.set(0, 0, rotZ);
+        tmpQuat.setFromEuler(tmpEuler);
+      } else {
+        tmpQuat.identity();
+      }
+      tmpScale.set(sx, sy, sz);
+      m.compose(tmpPos, tmpQuat, tmpScale);
+      boxEntries.push({ mat, castShadow, receiveShadow, matrix: m });
+    },
+    pushTank(wx, wy, wz) {
+      const m = new THREE.Matrix4().makeTranslation(wx, wy, wz);
+      tankMatrices.push(m);
+    },
+  };
+}
+
+export function flushTownHouseBatcher(
+  ctx: BuildingBuildContext,
+  cache: TownHouseAssetCache,
+  batcher: TownHouseBatcher
+): THREE.InstancedMesh[] {
+  const buckets = new Map<
+    string,
+    { mat: THREE.Material; castShadow: boolean; receiveShadow: boolean; matrices: THREE.Matrix4[] }
+  >();
+  for (const entry of batcher.boxEntries) {
+    const key = `${entry.mat.uuid}_${entry.castShadow ? 1 : 0}_${entry.receiveShadow ? 1 : 0}`;
+    let b = buckets.get(key);
+    if (!b) {
+      b = {
+        mat: entry.mat,
+        castShadow: entry.castShadow,
+        receiveShadow: entry.receiveShadow,
+        matrices: [],
+      };
+      buckets.set(key, b);
+    }
+    b.matrices.push(entry.matrix);
+  }
+  const created: THREE.InstancedMesh[] = [];
+  for (const b of buckets.values()) {
+    const inst = ctx.track(new THREE.InstancedMesh(cache.unitBoxGeo, b.mat, b.matrices.length));
+    for (let i = 0; i < b.matrices.length; i++) {
+      inst.setMatrixAt(i, b.matrices[i]);
+    }
+    inst.castShadow = b.castShadow;
+    inst.receiveShadow = b.receiveShadow;
+    inst.instanceMatrix.needsUpdate = true;
+    ctx.scene.add(inst);
+    created.push(inst);
+  }
+  if (batcher.tankMatrices.length > 0) {
+    const tankInst = ctx.track(
+      new THREE.InstancedMesh(cache.tankGeo, cache.tankMat, batcher.tankMatrices.length)
+    );
+    for (let i = 0; i < batcher.tankMatrices.length; i++) {
+      tankInst.setMatrixAt(i, batcher.tankMatrices[i]);
+    }
+    tankInst.castShadow = false;
+    tankInst.receiveShadow = false;
+    tankInst.instanceMatrix.needsUpdate = true;
+    ctx.scene.add(tankInst);
+    created.push(tankInst);
+  }
+  return created;
+}
+
+export function flushActionRings(ctx: BuildingBuildContext): THREE.InstancedMesh | null {
+  const entries = ctx.actionRingBatch;
+  if (!entries || entries.length === 0) return null;
+  const geo = ctx.track(new THREE.RingGeometry(1.1, 1.5, 24));
+  geo.rotateX(-Math.PI / 2);
+  const mat = ctx.track(new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide }));
+  const inst = ctx.track(new THREE.InstancedMesh(geo, mat, entries.length));
+  const dummy = new THREE.Object3D();
+  const col = new THREE.Color();
+  for (let i = 0; i < entries.length; i++) {
+    dummy.position.set(entries[i].x, 0.14, entries[i].z);
+    dummy.updateMatrix();
+    inst.setMatrixAt(i, dummy.matrix);
+    col.setHex(entries[i].color);
+    inst.setColorAt(i, col);
+  }
+  inst.instanceMatrix.needsUpdate = true;
+  if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
+  ctx.scene.add(inst);
+  return inst;
 }
 
 export type DoorSide = 'north' | 'south' | 'east' | 'west';
@@ -88,6 +229,15 @@ export interface BuildingBuildContext {
   colliders: BoxCollider[];
   interiorZones: InteriorZone[];
   interiorActions: InteriorActionZone[];
+  interiorCullGroups?: InteriorCullGroup[];
+  townHouseBatcher?: TownHouseBatcher;
+  actionRingBatch?: ActionRingBatchEntry[];
+  sharedShellCache?: {
+    tileWallNormal?: THREE.Texture;
+    trimMat?: THREE.MeshStandardMaterial;
+    glassMat?: THREE.MeshPhysicalMaterial;
+    floorMats?: Map<string, THREE.MeshStandardMaterial>;
+  };
   signEmissiveMats: THREE.MeshStandardMaterial[];
   streetLampGlowMats: THREE.MeshStandardMaterial[];
   facadeMaterials: THREE.MeshStandardMaterial[];
@@ -216,7 +366,8 @@ export function buildEnterableBuilding(
   const doorW = opts.doorWidth ?? 3.4;
   const doorH = opts.doorHeight ?? 3.3;
 
-  const tileWallNormal = track(createTileWallNormalTexture(maxAnisotropy, 3, 2));
+  const shared = (ctx.sharedShellCache ??= {});
+  const tileWallNormal = (shared.tileWallNormal ??= track(createTileWallNormalTexture(maxAnisotropy, 3, 2)));
   const wallMat = track(
     opts.muralWall
       ? new THREE.MeshStandardMaterial({
@@ -234,16 +385,16 @@ export function buildEnterableBuilding(
         })
   );
 
-  const trimMat = track(
+  const trimMat = (shared.trimMat ??= track(
     new THREE.MeshStandardMaterial({
       color: 0x334155,
       roughness: 0.55,
       metalness: 0.32,
       envMapIntensity: 0.38,
     })
-  );
+  ));
 
-  const glassMat = track(
+  const glassMat = (shared.glassMat ??= track(
     new THREE.MeshPhysicalMaterial({
       color: 0x7dd3fc,
       roughness: 0.12,
@@ -253,35 +404,40 @@ export function buildEnterableBuilding(
       clearcoat: 0.7,
       envMapIntensity: 0.75,
     })
-  );
+  ));
 
-  // Floor inside building
-  let floorTex: THREE.Texture | null = null;
-  let floorNormal: THREE.Texture | null = null;
-  if (opts.floorType === 'tile') {
-    floorTex = track(createTileFloorTexture('#e2e8f0', '#cbd5e1', maxAnisotropy, 4));
-    floorNormal = track(createPaverNormalTexture(maxAnisotropy, 4, 4));
-  } else if (opts.floorType === 'wood') {
-    floorTex = track(createWoodFloorTexture(maxAnisotropy, 3));
-    floorNormal = track(createWoodNormalTexture(maxAnisotropy, 3, 6));
-  } else if (opts.floorType === 'terrazzo') {
-    floorTex = track(createTileFloorTexture('#f5d0a9', '#e5b88b', maxAnisotropy, 5));
-    floorNormal = track(createPaverNormalTexture(maxAnisotropy, 5, 5));
-  } else {
-    floorTex = track(createPlazaPaverTexture(maxAnisotropy, 4, 4));
-    floorNormal = track(createPaverNormalTexture(maxAnisotropy, 4, 4));
+  // Floor inside building (cached by floorType)
+  const floorMats = (shared.floorMats ??= new Map());
+  let floorMat = floorMats.get(opts.floorType);
+  if (!floorMat) {
+    let floorTex: THREE.Texture;
+    let floorNormal: THREE.Texture;
+    if (opts.floorType === 'tile') {
+      floorTex = track(createTileFloorTexture('#e2e8f0', '#cbd5e1', maxAnisotropy, 4));
+      floorNormal = track(createPaverNormalTexture(maxAnisotropy, 4, 4));
+    } else if (opts.floorType === 'wood') {
+      floorTex = track(createWoodFloorTexture(maxAnisotropy, 3));
+      floorNormal = track(createWoodNormalTexture(maxAnisotropy, 3, 6));
+    } else if (opts.floorType === 'terrazzo') {
+      floorTex = track(createTileFloorTexture('#f5d0a9', '#e5b88b', maxAnisotropy, 5));
+      floorNormal = track(createPaverNormalTexture(maxAnisotropy, 5, 5));
+    } else {
+      floorTex = track(createPlazaPaverTexture(maxAnisotropy, 4, 4));
+      floorNormal = track(createPaverNormalTexture(maxAnisotropy, 4, 4));
+    }
+    floorMat = track(
+      new THREE.MeshStandardMaterial({
+        map: floorTex,
+        normalMap: floorNormal,
+        normalScale: new THREE.Vector2(0.32, 0.32),
+        color: opts.floorType === 'concrete' ? 0x94a3b8 : 0xffffff,
+        roughness: opts.floorType === 'wood' ? 0.72 : 0.65,
+        metalness: 0.0,
+        envMapIntensity: 0.25,
+      })
+    );
+    floorMats.set(opts.floorType, floorMat);
   }
-  const floorMat = track(
-    new THREE.MeshStandardMaterial({
-      map: floorTex,
-      normalMap: floorNormal,
-      normalScale: new THREE.Vector2(0.32, 0.32),
-      color: opts.floorType === 'concrete' ? 0x94a3b8 : 0xffffff,
-      roughness: opts.floorType === 'wood' ? 0.72 : 0.65,
-      metalness: 0.0,
-      envMapIntensity: 0.25,
-    })
-  );
   const floorMesh = new THREE.Mesh(
     track(new THREE.BoxGeometry(opts.w - 0.1, 0.12, opts.d - 0.1)),
     floorMat
@@ -568,6 +724,11 @@ export function addInteriorAction(
   actionType: InteriorActionZone['actionType'],
   color: number
 ): void {
+  if (ctx.actionRingBatch) {
+    ctx.actionRingBatch.push({ x, z, color });
+    ctx.interiorActions.push({ id, x, z, radius: 2.6, prompt, actionType, ringMesh: null });
+    return;
+  }
   const ringMesh = new THREE.Mesh(
     ctx.track(new THREE.RingGeometry(1.1, 1.5, 24)),
     ctx.track(new THREE.MeshBasicMaterial({ color, side: THREE.DoubleSide }))
@@ -578,8 +739,22 @@ export function addInteriorAction(
   ctx.interiorActions.push({ id, x, z, radius: 2.6, prompt, actionType, ringMesh });
 }
 
+function registerInteriorPropsGroup(
+  ctx: BuildingBuildContext,
+  cx: number,
+  cz: number,
+  maxDist = 66
+): THREE.Group {
+  const fg = new THREE.Group();
+  fg.visible = false;
+  ctx.scene.add(fg);
+  ctx.interiorCullGroups?.push({ group: fg, x: cx, z: cz, maxDist });
+  return fg;
+}
+
 export function populateFishMarketInterior(ctx: BuildingBuildContext, cx: number, cz: number): void {
-  const { track, colliders, scene, streetLampGlowMats } = ctx;
+  const { track, colliders, streetLampGlowMats } = ctx;
+  const fg = registerInteriorPropsGroup(ctx, cx, cz, 72);
   const counterMat = track(new THREE.MeshStandardMaterial({ color: 0x0f766e, roughness: 0.6 }));
   const iceMat = track(new THREE.MeshStandardMaterial({ color: 0xe0f2fe, roughness: 0.25 }));
   const stoolMat = track(new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.65 }));
@@ -588,26 +763,30 @@ export function populateFishMarketInterior(ctx: BuildingBuildContext, cx: number
   const bulbMat = track(new THREE.MeshStandardMaterial({ color: 0xfffbeb, emissive: 0xf59e0b, emissiveIntensity: 1.4 }));
   streetLampGlowMats.push(bulbMat);
 
-  // Two rows of seafood stalls along North & South inside Fish Market + fresh catch trays & hanging bulbs
+  const stallGeo = track(new THREE.BoxGeometry(16, 1.1, 2.4));
+  const iceGeo = track(new THREE.BoxGeometry(14.5, 0.25, 1.8));
+  const fishGeo = track(new THREE.BoxGeometry(1.1, 0.18, 0.45));
+  const basketGeo = track(new THREE.CylinderGeometry(0.45, 0.36, 0.38, 10));
+  const lampGeo = track(new THREE.SphereGeometry(0.22, 8, 8));
+
   [-7.5, 7.5].forEach((dz) => {
-    const stall = new THREE.Mesh(track(new THREE.BoxGeometry(16, 1.1, 2.4)), counterMat);
+    const stall = new THREE.Mesh(stallGeo, counterMat);
     stall.position.set(cx, 0.55, cz + dz);
-    stall.castShadow = true;
-    scene.add(stall);
+    stall.castShadow = false;
+    fg.add(stall);
 
-    const iceTray = new THREE.Mesh(track(new THREE.BoxGeometry(14.5, 0.25, 1.8)), iceMat);
+    const iceTray = new THREE.Mesh(iceGeo, iceMat);
     iceTray.position.set(cx, 1.2, cz + dz);
-    scene.add(iceTray);
+    fg.add(iceTray);
 
-    // Silver fish, shellfish baskets & warm hanging market lamps
     for (let dx = -5.5; dx <= 5.5; dx += 2.75) {
-      const fish = new THREE.Mesh(track(new THREE.BoxGeometry(1.1, 0.18, 0.45)), fishMat);
+      const fish = new THREE.Mesh(fishGeo, fishMat);
       fish.position.set(cx + dx, 1.38, cz + dz - 0.2);
-      const basket = new THREE.Mesh(track(new THREE.CylinderGeometry(0.45, 0.36, 0.38, 10)), basketMat);
+      const basket = new THREE.Mesh(basketGeo, basketMat);
       basket.position.set(cx + dx + 0.65, 1.48, cz + dz + 0.28);
-      const lamp = new THREE.Mesh(track(new THREE.SphereGeometry(0.22, 8, 8)), bulbMat);
+      const lamp = new THREE.Mesh(lampGeo, bulbMat);
       lamp.position.set(cx + dx, 3.65, cz + dz);
-      scene.add(fish, basket, lamp);
+      fg.add(fish, basket, lamp);
     }
 
     colliders.push({
@@ -619,19 +798,21 @@ export function populateFishMarketInterior(ctx: BuildingBuildContext, cx: number
     });
   });
 
-  // Central seafood dining tables + red Taiwanese plastic stools + oyster plates
+  const tableGeo = track(new THREE.CylinderGeometry(1.1, 1.1, 0.85, 16));
+  const plateGeo = track(new THREE.CylinderGeometry(0.42, 0.35, 0.12, 12));
+  const stoolGeo = track(new THREE.CylinderGeometry(0.28, 0.34, 0.46, 10));
   [-4, 4].forEach((dx) => {
-    const table = new THREE.Mesh(track(new THREE.CylinderGeometry(1.1, 1.1, 0.85, 16)), iceMat);
+    const table = new THREE.Mesh(tableGeo, iceMat);
     table.position.set(cx + dx, 0.425, cz);
-    const plate = new THREE.Mesh(track(new THREE.CylinderGeometry(0.42, 0.35, 0.12, 12)), basketMat);
+    const plate = new THREE.Mesh(plateGeo, basketMat);
     plate.position.set(cx + dx, 0.9, cz);
-    scene.add(table, plate);
+    fg.add(table, plate);
     colliders.push({ minX: cx + dx - 1.1, maxX: cx + dx + 1.1, minZ: cz - 1.1, maxZ: cz + 1.1, maxY: 1.1 });
 
     [-1.5, 1.5].forEach((sz) => {
-      const stool = new THREE.Mesh(track(new THREE.CylinderGeometry(0.28, 0.34, 0.46, 10)), stoolMat);
+      const stool = new THREE.Mesh(stoolGeo, stoolMat);
       stool.position.set(cx + dx, 0.23, cz + sz);
-      scene.add(stool);
+      fg.add(stool);
     });
   });
 
@@ -653,7 +834,8 @@ export function populateTempleInterior(
   zoneId = 'temple_pray_zone',
   templeName = '嘉應廟媽祖'
 ): void {
-  const { track, colliders, scene, maxAnisotropy, signEmissiveMats } = ctx;
+  const { track, colliders, maxAnisotropy, signEmissiveMats } = ctx;
+  const fg = registerInteriorPropsGroup(ctx, cx, cz, 64);
   const goldMat = track(new THREE.MeshStandardMaterial({ color: 0xd97706, roughness: 0.35, metalness: 0.65 }));
   const redWoodMat = track(new THREE.MeshStandardMaterial({ color: 0x7f1d1d, roughness: 0.62 }));
   const emberMat = track(new THREE.MeshStandardMaterial({ color: 0xfef08a, emissive: 0xf97316, emissiveIntensity: 1.8 }));
@@ -669,52 +851,52 @@ export function populateTempleInterior(
   );
   signEmissiveMats.push(lanternMat);
 
-  // Carved Red Temple Pillars with stone plinths
+  const plinthGeo = track(new THREE.CylinderGeometry(0.42, 0.46, 0.45, 12));
+  const colGeo = track(new THREE.CylinderGeometry(0.28, 0.3, 5.2, 12));
   [[-5.2, -3.2], [5.2, -3.2], [-5.2, 2.2], [5.2, 2.2]].forEach(([px, pz]) => {
-    const plinth = new THREE.Mesh(track(new THREE.CylinderGeometry(0.42, 0.46, 0.45, 12)), goldMat);
+    const plinth = new THREE.Mesh(plinthGeo, goldMat);
     plinth.position.set(cx + px, 0.22, cz + pz);
-    const col = new THREE.Mesh(track(new THREE.CylinderGeometry(0.28, 0.3, 5.2, 12)), redWoodMat);
+    const col = new THREE.Mesh(colGeo, redWoodMat);
     col.position.set(cx + px, 2.8, cz + pz);
-    scene.add(plinth, col);
+    fg.add(plinth, col);
     colliders.push({ minX: cx + px - 0.4, maxX: cx + px + 0.4, minZ: cz + pz - 0.4, maxZ: cz + pz + 0.4, maxY: 5.5 });
   });
 
-  // Hanging Red Temple Lanterns
+  const lanternGeo = track(new THREE.SphereGeometry(0.45, 12, 10));
   [[-3.2, -2.5], [3.2, -2.5], [-3.2, 2.6], [3.2, 2.6]].forEach(([lx, lz]) => {
-    const lantern = new THREE.Mesh(track(new THREE.SphereGeometry(0.45, 12, 10)), lanternMat);
+    const lantern = new THREE.Mesh(lanternGeo, lanternMat);
     lantern.scale.set(1, 1.25, 1);
     lantern.position.set(cx + lx, 4.35, cz + lz);
-    scene.add(lantern);
+    fg.add(lantern);
   });
 
-  // Grand Altar Table (神桌) + Offering bowls at North of temple
   const altar = new THREE.Mesh(track(new THREE.BoxGeometry(7.2, 1.5, 2.2)), redWoodMat);
   altar.position.set(cx, 0.75, cz - 4.4);
-  scene.add(altar);
+  fg.add(altar);
 
   const shrine = new THREE.Mesh(track(new THREE.BoxGeometry(4.2, 2.8, 1.2)), goldMat);
   shrine.position.set(cx, 2.4, cz - 5.0);
-  scene.add(shrine);
+  fg.add(shrine);
 
+  const bowlGeo = track(new THREE.CylinderGeometry(0.28, 0.18, 0.25, 10));
   [-2.2, 0, 2.2].forEach((ox) => {
-    const bowl = new THREE.Mesh(track(new THREE.CylinderGeometry(0.28, 0.18, 0.25, 10)), goldMat);
+    const bowl = new THREE.Mesh(bowlGeo, goldMat);
     bowl.position.set(cx + ox, 1.62, cz - 3.9);
-    scene.add(bowl);
+    fg.add(bowl);
   });
 
-  // Incense Burner (香爐)
   const censer = new THREE.Mesh(track(new THREE.CylinderGeometry(0.65, 0.5, 1.1, 14)), goldMat);
   censer.position.set(cx, 0.55, cz - 1.2);
-  scene.add(censer);
+  fg.add(censer);
   const embers = new THREE.Mesh(track(new THREE.CylinderGeometry(0.48, 0.48, 0.15, 12)), emberMat);
   embers.position.set(cx, 1.12, cz - 1.2);
-  scene.add(embers);
+  fg.add(embers);
 
-  // Red kneeling cushions
+  const cushionGeo = track(new THREE.BoxGeometry(1.1, 0.16, 0.9));
   [-1.8, 1.8].forEach((kx) => {
-    const cushion = new THREE.Mesh(track(new THREE.BoxGeometry(1.1, 0.16, 0.9)), redWoodMat);
+    const cushion = new THREE.Mesh(cushionGeo, redWoodMat);
     cushion.position.set(cx + kx, 0.16, cz + 0.8);
-    scene.add(cushion);
+    fg.add(cushion);
   });
 
   colliders.push({ minX: cx - 3.6, maxX: cx + 3.6, minZ: cz - 5.5, maxZ: cz - 3.3, maxY: 3.5 });
@@ -732,37 +914,37 @@ export function populateTempleInterior(
 }
 
 export function populateStore711Interior(ctx: BuildingBuildContext, cx: number, cz: number): void {
-  const { track, colliders, scene } = ctx;
+  const { track, colliders } = ctx;
+  const fg = registerInteriorPropsGroup(ctx, cx, cz, 60);
   const counterMat = track(new THREE.MeshStandardMaterial({ color: 0x16a34a, roughness: 0.55 }));
   const orangeStripeMat = track(new THREE.MeshStandardMaterial({ color: 0xf97316, roughness: 0.5 }));
   const shelfMat = track(new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.6 }));
   const coffeeMat = track(new THREE.MeshStandardMaterial({ color: 0x1e293b, metalness: 0.55, roughness: 0.35 }));
   const coolerGlow = track(new THREE.MeshStandardMaterial({ color: 0xe0f2fe, emissive: 0x38bdf8, emissiveIntensity: 0.7 }));
 
-  // Refrigerated drink wall along East wall
   const cooler = new THREE.Mesh(track(new THREE.BoxGeometry(1.4, 2.8, 11)), coolerGlow);
   cooler.position.set(cx + 6.5, 1.4, cz);
-  scene.add(cooler);
+  fg.add(cooler);
   colliders.push({ minX: cx + 5.8, maxX: cx + 7.2, minZ: cz - 5.5, maxZ: cz + 5.5, maxY: 3 });
 
-  // Snack aisles with orange convenience stripe trim
+  const aisleGeo = track(new THREE.BoxGeometry(5.5, 1.7, 1.1));
+  const trimGeo = track(new THREE.BoxGeometry(5.55, 0.16, 1.14));
   [-1.8, 2.2].forEach((sz) => {
-    const aisle = new THREE.Mesh(track(new THREE.BoxGeometry(5.5, 1.7, 1.1)), shelfMat);
+    const aisle = new THREE.Mesh(aisleGeo, shelfMat);
     aisle.position.set(cx - 0.5, 0.85, cz + sz);
-    const trim = new THREE.Mesh(track(new THREE.BoxGeometry(5.55, 0.16, 1.14)), orangeStripeMat);
+    const trim = new THREE.Mesh(trimGeo, orangeStripeMat);
     trim.position.set(cx - 0.5, 1.65, cz + sz);
-    scene.add(aisle, trim);
+    fg.add(aisle, trim);
     colliders.push({ minX: cx - 3.25, maxX: cx + 2.25, minZ: cz + sz - 0.55, maxZ: cz + sz + 0.55, maxY: 2 });
   });
 
-  // Checkout counter + City Cafe espresso machine & Slurpee kiosk
   const checkout = new THREE.Mesh(track(new THREE.BoxGeometry(1.8, 1.1, 4.8)), counterMat);
   checkout.position.set(cx - 5.4, 0.55, cz - 2.5);
   const coffeeMaker = new THREE.Mesh(track(new THREE.BoxGeometry(0.75, 0.8, 1.1)), coffeeMat);
   coffeeMaker.position.set(cx - 5.4, 1.5, cz - 3.8);
   const atm = new THREE.Mesh(track(new THREE.BoxGeometry(0.9, 1.9, 0.9)), counterMat);
   atm.position.set(cx - 5.6, 0.95, cz + 4.4);
-  scene.add(checkout, coffeeMaker, atm);
+  fg.add(checkout, coffeeMaker, atm);
   colliders.push({ minX: cx - 6.3, maxX: cx - 4.5, minZ: cz - 4.9, maxZ: cz - 0.1, maxY: 1.5 });
   colliders.push({ minX: cx - 6.1, maxX: cx - 5.1, minZ: cz + 3.9, maxZ: cz + 4.9, maxY: 2.0 });
 
@@ -778,31 +960,32 @@ export function populateStore711Interior(ctx: BuildingBuildContext, cx: number, 
 }
 
 export function populatePoliceInterior(ctx: BuildingBuildContext, cx: number, cz: number): void {
-  const { track, colliders, scene } = ctx;
+  const { track, colliders } = ctx;
+  const fg = registerInteriorPropsGroup(ctx, cx, cz, 60);
   const deskMat = track(new THREE.MeshStandardMaterial({ color: 0x1e3a8a, roughness: 0.6 }));
   const steelMat = track(new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.35, metalness: 0.85 }));
   const screenMat = track(new THREE.MeshStandardMaterial({ color: 0x0f172a, emissive: 0x38bdf8, emissiveIntensity: 0.85 }));
 
   const reception = new THREE.Mesh(track(new THREE.BoxGeometry(2.0, 1.2, 8.0)), deskMat);
   reception.position.set(cx + 2.5, 0.6, cz);
-  scene.add(reception);
+  fg.add(reception);
   colliders.push({ minX: cx + 1.5, maxX: cx + 3.5, minZ: cz - 4.0, maxZ: cz + 4.0, maxY: 1.5 });
 
-  // Dual dispatch monitors & filing cabinet
+  const monGeo = track(new THREE.BoxGeometry(0.18, 0.55, 0.9));
   [-1.8, 1.8].forEach((mz) => {
-    const mon = new THREE.Mesh(track(new THREE.BoxGeometry(0.18, 0.55, 0.9)), screenMat);
+    const mon = new THREE.Mesh(monGeo, screenMat);
     mon.position.set(cx + 2.5, 1.55, cz + mz);
-    scene.add(mon);
+    fg.add(mon);
   });
   const patrolBoard = new THREE.Mesh(track(new THREE.BoxGeometry(4.8, 1.8, 0.15)), screenMat);
   patrolBoard.position.set(cx - 2.5, 2.5, cz - 8.4);
-  scene.add(patrolBoard);
+  fg.add(patrolBoard);
 
-  // Holding cell bars at back
+  const barGeo = track(new THREE.CylinderGeometry(0.06, 0.06, 4.2, 6));
   for (let bz = -5; bz <= 5; bz += 1.2) {
-    const bar = new THREE.Mesh(track(new THREE.CylinderGeometry(0.06, 0.06, 4.2, 6)), steelMat);
+    const bar = new THREE.Mesh(barGeo, steelMat);
     bar.position.set(cx + 6.5, 2.1, cz + bz);
-    scene.add(bar);
+    fg.add(bar);
   }
   colliders.push({ minX: cx + 6.2, maxX: cx + 6.8, minZ: cz - 5.2, maxZ: cz + 5.2, maxY: 4.5 });
 
@@ -818,7 +1001,8 @@ export function populatePoliceInterior(ctx: BuildingBuildContext, cx: number, cz
 }
 
 export function populateGarageInterior(ctx: BuildingBuildContext, cx: number, cz: number): void {
-  const { track, colliders, scene } = ctx;
+  const { track, colliders } = ctx;
+  const fg = registerInteriorPropsGroup(ctx, cx, cz, 64);
   const redSteel = track(new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.42, metalness: 0.62 }));
   const blueSteel = track(new THREE.MeshStandardMaterial({ color: 0x0284c7, roughness: 0.48, metalness: 0.45 }));
   const tireMat = track(new THREE.MeshStandardMaterial({ color: 0x181b20, roughness: 0.88 }));
@@ -830,11 +1014,11 @@ export function populateGarageInterior(ctx: BuildingBuildContext, cx: number, cz
     new THREE.MeshStandardMaterial({ color: 0x0f172a, emissive: 0x22c55e, emissiveIntensity: 0.85, roughness: 0.35 })
   );
 
-  // Hydraulic 2-post lift with overhead crossbeam (open center drive-in bay)
+  const postGeo = track(new THREE.BoxGeometry(0.62, 4.1, 0.62));
   [-4.2, 4.2].forEach((dz) => {
-    const post = new THREE.Mesh(track(new THREE.BoxGeometry(0.62, 4.1, 0.62)), redSteel);
+    const post = new THREE.Mesh(postGeo, redSteel);
     post.position.set(cx + 1.5, 2.05, cz + dz);
-    scene.add(post);
+    fg.add(post);
     colliders.push({ minX: cx + 1.18, maxX: cx + 1.82, minZ: cz + dz - 0.32, maxZ: cz + dz + 0.32, maxY: 4.2 });
   });
   const liftCrossbeam = new THREE.Mesh(track(new THREE.BoxGeometry(0.42, 0.32, 8.9)), redSteel);
@@ -844,35 +1028,33 @@ export function populateGarageInterior(ctx: BuildingBuildContext, cx: number, cz
   [-1.25, 1.25].forEach((pz) => {
     const pad = new THREE.Mesh(padGeo, bayGuideMat);
     pad.position.set(cx + 0.2, 0.14, cz + pz);
-    scene.add(pad);
+    fg.add(pad);
   });
-  scene.add(liftCrossbeam);
+  fg.add(liftCrossbeam);
 
-  // Spray booth LED light strips on interior flank walls
   const ledGeo = track(new THREE.BoxGeometry(5.2, 0.14, 0.08));
   [-6.8, 6.8].forEach((dz) => {
     const strip = new THREE.Mesh(ledGeo, boothLedMat);
     strip.position.set(cx + 0.5, 2.75, cz + dz);
-    scene.add(strip);
+    fg.add(strip);
   });
 
-  // Rim & tire display rack along back wall
   const rackFrame = new THREE.Mesh(track(new THREE.BoxGeometry(0.55, 2.2, 3.2)), blueSteel);
   rackFrame.position.set(cx + 7.5, 1.1, cz - 5.2);
-  scene.add(rackFrame);
+  fg.add(rackFrame);
   const displayRimGeo = track(new THREE.CylinderGeometry(0.36, 0.36, 0.2, 14));
   displayRimGeo.rotateZ(Math.PI / 2);
   for (let i = 0; i < 3; i++) {
     const rim = new THREE.Mesh(displayRimGeo, rimChrome);
     rim.position.set(cx + 7.15, 0.72 + i * 0.65, cz - 5.2 + (i - 1) * 0.9);
-    scene.add(rim);
+    fg.add(rim);
   }
   const tireGeo = track(new THREE.TorusGeometry(0.45, 0.18, 8, 16));
   for (let i = 0; i < 3; i++) {
     const tire = new THREE.Mesh(tireGeo, tireMat);
     tire.rotation.x = Math.PI / 2;
     tire.position.set(cx + 6.9, 0.2 + i * 0.36, cz - 2.9);
-    scene.add(tire);
+    fg.add(tire);
   }
 
   const compressor = new THREE.Mesh(track(new THREE.CylinderGeometry(0.42, 0.42, 1.4, 12)), blueSteel);
@@ -884,7 +1066,7 @@ export function populateGarageInterior(ctx: BuildingBuildContext, cx: number, cz
   diagConsole.position.set(cx + 5.2, 0.75, cz + 5.8);
   const diagScreen = new THREE.Mesh(track(new THREE.BoxGeometry(0.1, 0.55, 0.72)), terminalMat);
   diagScreen.position.set(cx + 4.86, 1.42, cz + 5.8);
-  scene.add(compressor, bench, diagConsole, diagScreen);
+  fg.add(compressor, bench, diagConsole, diagScreen);
   colliders.push({ minX: cx + 6.7, maxX: cx + 8.3, minZ: cz - 0.6, maxZ: cz + 5.2, maxY: 1.5 });
 
   addInteriorAction(
@@ -909,7 +1091,8 @@ export function populateRestaurantInterior(
     prompt: string;
   }
 ): void {
-  const { track, colliders, scene } = ctx;
+  const { track, colliders } = ctx;
+  const fg = registerInteriorPropsGroup(ctx, cx, cz, 58);
   const woodMat = track(new THREE.MeshStandardMaterial({ color: 0x7c4a2d, roughness: 0.72 }));
   const counterMat = track(
     new THREE.MeshStandardMaterial({
@@ -948,15 +1131,13 @@ export function populateRestaurantInterior(
     })
   );
 
-  // Back ordering counter + illuminated menu board
   const counter = new THREE.Mesh(track(new THREE.BoxGeometry(7.2, 1.08, 1.35)), counterMat);
   counter.position.set(cx, 0.54, cz - 3.6);
   const menuBoard = new THREE.Mesh(track(new THREE.BoxGeometry(5.2, 1.15, 0.14)), menuMat);
   menuBoard.position.set(cx, 2.85, cz - 5.2);
-  scene.add(counter, menuBoard);
+  fg.add(counter, menuBoard);
   colliders.push({ minX: cx - 3.6, maxX: cx + 3.6, minZ: cz - 4.3, maxZ: cz - 2.9, maxY: 1.25 });
 
-  // Dining tables + dishes + stools using shared geometries
   const tableGeo = track(new THREE.BoxGeometry(1.7, 0.78, 1.25));
   const stoolGeo = track(new THREE.CylinderGeometry(0.24, 0.24, 0.52, 8));
   const bowlGeo = track(new THREE.CylinderGeometry(0.18, 0.12, 0.1, 8));
@@ -971,12 +1152,12 @@ export function populateRestaurantInterior(
     bowlB.position.set(cx + tx + 0.35, 0.83, cz + 0.65);
     const lamp = new THREE.Mesh(lampGeo, pendantMat);
     lamp.position.set(cx + tx, 2.75, cz + 0.65);
-    scene.add(tbl, bowlA, bowlB, lamp);
+    fg.add(tbl, bowlA, bowlB, lamp);
 
     [-0.95, 0.95].forEach((sz) => {
       const s = new THREE.Mesh(stoolGeo, stoolMat);
       s.position.set(cx + tx, 0.26, cz + 0.65 + sz);
-      scene.add(s);
+      fg.add(s);
     });
     colliders.push({
       minX: cx + tx - 0.85,
@@ -991,7 +1172,8 @@ export function populateRestaurantInterior(
 }
 
 export function populateCottageInterior(ctx: BuildingBuildContext, cx: number, cz: number, withSaltMode = false): void {
-  const { track, colliders, scene } = ctx;
+  const { track, colliders } = ctx;
+  const fg = registerInteriorPropsGroup(ctx, cx, cz, 56);
   const woodMat = track(new THREE.MeshStandardMaterial({ color: 0x7c4a2d, roughness: 0.78 }));
   const sofaMat = track(new THREE.MeshStandardMaterial({ color: withSaltMode ? 0xe2e8f0 : 0x0ea5e9, roughness: 0.8 }));
   const rugMat = track(new THREE.MeshStandardMaterial({ color: withSaltMode ? 0xbae6fd : 0xfde68a, roughness: 0.92 }));
@@ -1003,20 +1185,21 @@ export function populateCottageInterior(ctx: BuildingBuildContext, cx: number, c
   table.position.set(cx, 0.39, cz);
   const teaTray = new THREE.Mesh(track(new THREE.CylinderGeometry(0.35, 0.35, 0.14, 10)), ceramicMat);
   teaTray.position.set(cx, 0.85, cz);
-  scene.add(rug, table, teaTray);
+  fg.add(rug, table, teaTray);
   colliders.push({ minX: cx - 1.2, maxX: cx + 1.2, minZ: cz - 0.8, maxZ: cz + 0.8, maxY: 1.1 });
 
   const sofa = new THREE.Mesh(track(new THREE.BoxGeometry(3.2, 0.9, 1.2)), sofaMat);
   sofa.position.set(cx, 0.45, cz - 3.2);
-  scene.add(sofa);
+  fg.add(sofa);
   colliders.push({ minX: cx - 1.6, maxX: cx + 1.6, minZ: cz - 3.8, maxZ: cz - 2.6, maxY: 1.2 });
 
   if (withSaltMode) {
     const saltBagMat = track(new THREE.MeshStandardMaterial({ color: 0xf1f5f9, roughness: 0.85 }));
+    const bagGeo = track(new THREE.BoxGeometry(0.85, 0.55, 1.1));
     [-4.5, -3.5].forEach((sx) => {
-      const bag = new THREE.Mesh(track(new THREE.BoxGeometry(0.85, 0.55, 1.1)), saltBagMat);
+      const bag = new THREE.Mesh(bagGeo, saltBagMat);
       bag.position.set(cx + sx, 0.38, cz - 2.8);
-      scene.add(bag);
+      fg.add(bag);
     });
     addInteriorAction(
       ctx,
@@ -1176,11 +1359,15 @@ export function buildEnterableTownHouse(
   cache: TownHouseAssetCache,
   opts: TownHouseOpts
 ): void {
-  const { scene, colliders, interiorZones, track } = ctx;
+  const { scene, colliders, interiorZones, townHouseBatcher, interiorCullGroups, track } = ctx;
   const { x, z, w, d, h, kind, doorSide, styleIdx, isMobileProfile } = opts;
 
-  const group = new THREE.Group();
-  group.position.set(x, 0, z);
+  const interiorGroup = new THREE.Group();
+  interiorGroup.position.set(x, 0, z);
+  interiorGroup.visible = false;
+  // 若未使用批處理器才需要建立外殼 Group；使用批處理器時外觀全由 InstancedMesh 統一繪製
+  const exteriorGroup = townHouseBatcher ? null : new THREE.Group();
+  if (exteriorGroup) exteriorGroup.position.set(x, 0, z);
 
   const wallH =
     kind === 'shophouse' || kind === 'apartment' || kind === 'townhouse'
@@ -1199,7 +1386,7 @@ export function buildEnterableTownHouse(
       : cache.wallMats[styleIdx % cache.wallMats.length];
   const roofMat = kind === 'shed' ? cache.shedRoofMat : cache.roofMats[styleIdx % cache.roofMats.length];
 
-  const addBox = (
+  const addExteriorBox = (
     sx: number,
     sy: number,
     sz: number,
@@ -1208,18 +1395,42 @@ export function buildEnterableTownHouse(
     pz: number,
     mat: THREE.Material,
     cast = false,
+    receive = false,
+    rotZ = 0
+  ) => {
+    const canCast = cast && !isMobileProfile;
+    if (townHouseBatcher) {
+      townHouseBatcher.pushBox(mat, sx, sy, sz, x + px, py, z + pz, canCast, receive, rotZ);
+      return;
+    }
+    const m = new THREE.Mesh(cache.unitBoxGeo, mat);
+    m.scale.set(sx, sy, sz);
+    m.position.set(px, py, pz);
+    if (rotZ !== 0) m.rotation.z = rotZ;
+    if (canCast) m.castShadow = true;
+    if (receive) m.receiveShadow = true;
+    exteriorGroup!.add(m);
+  };
+
+  const addInteriorBox = (
+    sx: number,
+    sy: number,
+    sz: number,
+    px: number,
+    py: number,
+    pz: number,
+    mat: THREE.Material,
     receive = false
   ) => {
     const m = new THREE.Mesh(cache.unitBoxGeo, mat);
     m.scale.set(sx, sy, sz);
     m.position.set(px, py, pz);
-    if (cast && !isMobileProfile) m.castShadow = true;
     if (receive) m.receiveShadow = true;
-    group.add(m);
+    interiorGroup.add(m);
   };
 
-  // Floor slab (interior tile or wood)
-  addBox(
+  // Floor slab (distance-culled interior)
+  addInteriorBox(
     w - 0.15,
     0.1,
     d - 0.15,
@@ -1227,7 +1438,6 @@ export function buildEnterableTownHouse(
     0.05,
     0,
     kind === 'gable' ? cache.floorWoodMat : cache.floorTileMat,
-    false,
     true
   );
 
@@ -1246,7 +1456,7 @@ export function buildEnterableTownHouse(
         const wz = isEW ? sign * off : aOff;
         const sx = isEW ? sideLen : wallThick;
         const sz = isEW ? wallThick : sideLen;
-        addBox(sx, wallH, sz, wx, wallH / 2, wz, groundWallMat, false, true);
+        addExteriorBox(sx, wallH, sz, wx, wallH / 2, wz, groundWallMat, false, true);
         colliders.push({
           minX: x + wx - sx / 2,
           maxX: x + wx + sx / 2,
@@ -1257,14 +1467,13 @@ export function buildEnterableTownHouse(
         });
       });
 
-      // Doorway lintel above head height
       if (wallH > doorH) {
         const lH = wallH - doorH;
         const wx = isEW ? 0 : sign * off;
         const wz = isEW ? sign * off : 0;
         const sx = isEW ? doorW : wallThick;
         const sz = isEW ? wallThick : doorW;
-        addBox(sx, lH, sz, wx, doorH + lH / 2, wz, groundWallMat, false, false);
+        addExteriorBox(sx, lH, sz, wx, doorH + lH / 2, wz, groundWallMat, false, false);
         colliders.push({
           minX: x + wx - sx / 2,
           maxX: x + wx + sx / 2,
@@ -1275,14 +1484,12 @@ export function buildEnterableTownHouse(
         });
       }
 
-      // Door frame trim pillars, warm porch lamp & flanking exterior flower planters
       [-doorW / 2, doorW / 2].forEach((dp) => {
         const wx = isEW ? dp : sign * off;
         const wz = isEW ? sign * off : dp;
-        addBox(0.16, doorH, wallThick + 0.08, wx, doorH / 2, wz, cache.trimMat);
+        addExteriorBox(0.16, doorH, wallThick + 0.08, wx, doorH / 2, wz, cache.trimMat);
       });
-      // Doorway threshold + small canopy awning + wall lamp
-      addBox(
+      addExteriorBox(
         isEW ? doorW + 0.8 : 0.9,
         0.1,
         isEW ? 0.9 : doorW + 0.8,
@@ -1292,7 +1499,7 @@ export function buildEnterableTownHouse(
         cache.parapetMat
       );
       if (kind !== 'shed') {
-        addBox(
+        addExteriorBox(
           isEW ? doorW + 0.8 : 1.05,
           0.16,
           isEW ? 1.05 : doorW + 0.8,
@@ -1301,7 +1508,7 @@ export function buildEnterableTownHouse(
           isEW ? sign * (off + 0.62) : 0,
           styleIdx % 2 === 0 ? cache.awningMatA : cache.awningMatB
         );
-        addBox(
+        addExteriorBox(
           isEW ? 0.22 : 0.16,
           0.26,
           isEW ? 0.16 : 0.22,
@@ -1315,8 +1522,8 @@ export function buildEnterableTownHouse(
             const pAlong = pSide * (doorW / 2 + 0.78);
             const px = isEW ? pAlong : sign * (off + 0.55);
             const pz = isEW ? sign * (off + 0.55) : pAlong;
-            addBox(0.68, 0.38, 0.68, px, 0.19, pz, cache.planterPotMat);
-            addBox(0.56, 0.34, 0.56, px, 0.54, pz, cache.foliageMat);
+            addExteriorBox(0.68, 0.38, 0.68, px, 0.19, pz, cache.planterPotMat);
+            addExteriorBox(0.56, 0.34, 0.56, px, 0.54, pz, cache.foliageMat);
           });
         }
       }
@@ -1325,7 +1532,7 @@ export function buildEnterableTownHouse(
       const wz = isEW ? sign * off : 0;
       const sx = isEW ? len : wallThick;
       const sz = isEW ? wallThick : len;
-      addBox(sx, wallH, sz, wx, wallH / 2, wz, groundWallMat, false, true);
+      addExteriorBox(sx, wallH, sz, wx, wallH / 2, wz, groundWallMat, false, true);
       colliders.push({
         minX: x + wx - sx / 2,
         maxX: x + wx + sx / 2,
@@ -1335,9 +1542,8 @@ export function buildEnterableTownHouse(
         maxY: wallH,
       });
 
-      // Side/Back glass window pane with exterior frame & sill (shared unitBoxGeo = near-zero memory)
       if (len > 4.5) {
-        addBox(
+        addExteriorBox(
           isEW ? len * 0.45 : wallThick + 0.06,
           1.2,
           isEW ? wallThick + 0.06 : len * 0.45,
@@ -1346,7 +1552,7 @@ export function buildEnterableTownHouse(
           wz,
           cache.glassMat
         );
-        addBox(
+        addExteriorBox(
           isEW ? len * 0.45 + 0.24 : wallThick + 0.2,
           0.12,
           isEW ? wallThick + 0.2 : len * 0.45 + 0.24,
@@ -1359,23 +1565,21 @@ export function buildEnterableTownHouse(
     }
   });
 
-  // Interior ceiling slab + warm ceiling LED strip
-  addBox(w - 0.1, 0.16, d - 0.1, 0, wallH - 0.08, 0, cache.trimMat);
-  addBox(w * 0.42, 0.1, d * 0.22, 0, wallH - 0.18, 0, cache.ceilingLightMat);
+  // Interior ceiling slab + warm ceiling LED strip + furniture (all distance-culled!)
+  addInteriorBox(w - 0.1, 0.16, d - 0.1, 0, wallH - 0.08, 0, cache.trimMat);
+  addInteriorBox(w * 0.42, 0.1, d * 0.22, 0, wallH - 0.18, 0, cache.ceilingLightMat);
 
-  // Furnished Taiwanese Interior (Rug, Dining Table + Tea Tray, Sofa opposite entrance, TV cabinet)
   const isEW = doorSide === 'north' || doorSide === 'south';
   const doorDir = doorSide === 'south' || doorSide === 'east' ? 1 : -1;
-  // Place sofa/TV on opposite interior half from entrance so doorway stays wide open
   const oppOff = -doorDir * ((isEW ? d : w) * 0.26);
   const rugX = isEW ? 0 : oppOff * 0.35;
   const rugZ = isEW ? oppOff * 0.35 : 0;
 
-  addBox(3.4, 0.03, 2.4, rugX, 0.11, rugZ, cache.rugMat);
-  addBox(1.9, 0.74, 1.2, rugX, 0.37, rugZ, cache.woodMat);
+  addInteriorBox(3.4, 0.03, 2.4, rugX, 0.11, rugZ, cache.rugMat);
+  addInteriorBox(1.9, 0.74, 1.2, rugX, 0.37, rugZ, cache.woodMat);
   const teaMesh = new THREE.Mesh(cache.teaGeo, cache.ceramicMat);
   teaMesh.position.set(rugX, 0.8, rugZ);
-  group.add(teaMesh);
+  interiorGroup.add(teaMesh);
   colliders.push({
     minX: x + rugX - 0.95,
     maxX: x + rugX + 0.95,
@@ -1389,7 +1593,7 @@ export function buildEnterableTownHouse(
   const sofaZ = isEW ? oppOff : 0;
   const sofaW = isEW ? Math.min(3.2, w * 0.35) : 1.05;
   const sofaD = isEW ? 1.05 : Math.min(3.2, d * 0.35);
-  addBox(sofaW, 0.86, sofaD, sofaX, 0.43, sofaZ, styleIdx % 2 === 0 ? cache.sofaMatA : cache.sofaMatB);
+  addInteriorBox(sofaW, 0.86, sofaD, sofaX, 0.43, sofaZ, styleIdx % 2 === 0 ? cache.sofaMatA : cache.sofaMatB);
   colliders.push({
     minX: x + sofaX - sofaW / 2,
     maxX: x + sofaX + sofaW / 2,
@@ -1399,20 +1603,18 @@ export function buildEnterableTownHouse(
     maxY: 1.1,
   });
 
-  // Side wooden cabinet / TV counter along non-door flank wall
   const cabX = isEW ? -w * 0.34 : 0;
   const cabZ = isEW ? 0 : -d * 0.34;
-  addBox(isEW ? 0.85 : 2.2, 0.9, isEW ? 2.2 : 0.85, cabX, 0.45, cabZ, cache.woodMat);
-  addBox(isEW ? 0.18 : 1.4, 0.8, isEW ? 1.4 : 0.18, cabX, 1.3, cabZ, cache.tvMat);
+  addInteriorBox(isEW ? 0.85 : 2.2, 0.9, isEW ? 2.2 : 0.85, cabX, 0.45, cabZ, cache.woodMat);
+  addInteriorBox(isEW ? 0.18 : 1.4, 0.8, isEW ? 1.4 : 0.18, cabX, 1.3, cabZ, cache.tvMat);
 
   // Upper Floors & Roof
   let roofBaseY = wallH;
   if (kind === 'shophouse' || kind === 'townhouse' || kind === 'apartment') {
     const upperH = Math.max(3.5, h - wallH);
-    addBox(w, upperH, d, 0, wallH + upperH / 2, 0, upperWallMat, true, true);
+    addExteriorBox(w, upperH, d, 0, wallH + upperH / 2, 0, upperWallMat, true, true);
 
-    // Street-front arcade canopy / 2nd-floor balcony ledge on doorSide
-    addBox(
+    addExteriorBox(
       isEW ? w + 0.4 : 1.5,
       0.24,
       isEW ? 1.5 : d + 0.4,
@@ -1422,8 +1624,7 @@ export function buildEnterableTownHouse(
       cache.canopyMat
     );
     if (kind === 'apartment') {
-      // Mid-tier balcony slab + stairwell penthouse on roof
-      addBox(
+      addExteriorBox(
         isEW ? w + 0.35 : 1.35,
         0.22,
         isEW ? 1.35 : d + 0.35,
@@ -1432,15 +1633,19 @@ export function buildEnterableTownHouse(
         isEW ? doorDir * (d / 2 + 0.55) : 0,
         cache.parapetMat
       );
-      addBox(w * 0.32, 2.2, d * 0.32, -w * 0.2, wallH + upperH + 1.1, d * 0.16, groundWallMat);
+      addExteriorBox(w * 0.32, 2.2, d * 0.32, -w * 0.2, wallH + upperH + 1.1, d * 0.16, groundWallMat);
     }
 
     const topY = wallH + upperH;
-    addBox(w + 0.35, 0.55, d + 0.35, 0, topY + 0.25, 0, cache.parapetMat);
-    const tank = new THREE.Mesh(cache.tankGeo, cache.tankMat);
-    tank.position.set(w * 0.25, topY + 1.15, -d * 0.22);
-    group.add(tank);
-    addBox(
+    addExteriorBox(w + 0.35, 0.55, d + 0.35, 0, topY + 0.25, 0, cache.parapetMat);
+    if (townHouseBatcher) {
+      townHouseBatcher.pushTank(x + w * 0.25, topY + 1.15, z - d * 0.22);
+    } else {
+      const tank = new THREE.Mesh(cache.tankGeo, cache.tankMat);
+      tank.position.set(w * 0.25, topY + 1.15, -d * 0.22);
+      exteriorGroup!.add(tank);
+    }
+    addExteriorBox(
       isEW ? 0.8 : 0.4,
       0.55,
       isEW ? 0.4 : 0.8,
@@ -1451,31 +1656,40 @@ export function buildEnterableTownHouse(
     );
     roofBaseY = topY + (kind === 'apartment' ? 2.4 : 1.0);
   } else if (kind === 'shed') {
-    addBox(w + 0.9, 0.55, d + 0.9, 0, wallH + 0.25, 0, roofMat, true, false);
+    addExteriorBox(w + 0.9, 0.55, d + 0.9, 0, wallH + 0.25, 0, roofMat, true, false);
     roofBaseY = wallH + 0.6;
   } else {
     const upperH = Math.max(2.6, h - wallH);
-    addBox(w, upperH, d, 0, wallH + upperH / 2, 0, upperWallMat, true, true);
+    addExteriorBox(w, upperH, d, 0, wallH + upperH / 2, 0, upperWallMat, true, true);
     const topY = wallH + upperH;
 
-    // Pitched roof built via rotated sloped box leaves (zero per-house ExtrudeGeometry!)
     const hw = w / 2 + 0.55;
     const peak = 2.0;
     const slopeLen = Math.hypot(hw, peak);
     const slopeAng = Math.atan2(peak, hw);
     [-1, 1].forEach((s) => {
-      const leaf = new THREE.Mesh(cache.unitBoxGeo, roofMat);
-      leaf.scale.set(slopeLen, 0.22, d + 1.0);
-      leaf.position.set(s * (hw / 2), topY + peak / 2 - 0.05, 0);
-      leaf.rotation.z = -s * slopeAng;
-      if (!isMobileProfile) leaf.castShadow = true;
-      group.add(leaf);
+      addExteriorBox(
+        slopeLen,
+        0.22,
+        d + 1.0,
+        s * (hw / 2),
+        topY + peak / 2 - 0.05,
+        0,
+        roofMat,
+        true,
+        false,
+        -s * slopeAng
+      );
     });
 
-    const tank = new THREE.Mesh(cache.tankGeo, cache.tankMat);
-    tank.position.set(w * 0.26, topY + 1.1, -d * 0.25);
-    group.add(tank);
-    addBox(
+    if (townHouseBatcher) {
+      townHouseBatcher.pushTank(x + w * 0.26, topY + 1.1, z - d * 0.25);
+    } else {
+      const tank = new THREE.Mesh(cache.tankGeo, cache.tankMat);
+      tank.position.set(w * 0.26, topY + 1.1, -d * 0.25);
+      exteriorGroup!.add(tank);
+    }
+    addExteriorBox(
       isEW ? 0.75 : 0.38,
       0.5,
       isEW ? 0.38 : 0.75,
@@ -1487,9 +1701,10 @@ export function buildEnterableTownHouse(
     roofBaseY = topY + peak;
   }
 
-  scene.add(group);
+  if (exteriorGroup) scene.add(exteriorGroup);
+  scene.add(interiorGroup);
+  interiorCullGroups?.push({ group: interiorGroup, x, z, maxDist: 44 });
 
-  // Register Interior Zone so walking in smoothly toggles indoor camera & ceiling lighting
   interiorZones.push({
     id: opts.id,
     name: opts.name,
@@ -1500,7 +1715,6 @@ export function buildEnterableTownHouse(
     ceilingY: wallH,
   });
 
-  // Roof Collider above wallH so players/cars never clip through the roof from above
   colliders.push({
     minX: x - w / 2,
     maxX: x + w / 2,

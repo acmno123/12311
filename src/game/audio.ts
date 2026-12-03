@@ -182,6 +182,14 @@ export class GameAudio {
   private sirenGain: GainNode | null = null;
   private sirenLfo: OscillatorNode | null = null;
 
+  // 預先配置的空間環境音匯流排（海浪、魚市人聲、雨聲）
+  private oceanSource: AudioBufferSourceNode | null = null;
+  private oceanGain: GainNode | null = null;
+  private marketSource: AudioBufferSourceNode | null = null;
+  private marketGain: GainNode | null = null;
+  private rainSource: AudioBufferSourceNode | null = null;
+  private rainGain: GainNode | null = null;
+
   // Zone BGM & GTA Radio Bus
   private bgmBus: GainNode | null = null;
   private bgmFilter: BiquadFilterNode | null = null;
@@ -415,6 +423,53 @@ export class GameAudio {
       this.sirenLfo = lfo;
       this.sirenGain = sGain;
 
+      const oceanSrc = ctx.createBufferSource();
+      oceanSrc.buffer = noiseBuffer;
+      oceanSrc.loop = true;
+      const oceanLp = ctx.createBiquadFilter();
+      oceanLp.type = 'lowpass';
+      oceanLp.frequency.value = 320;
+      const oceanG = ctx.createGain();
+      oceanG.gain.value = 0;
+      oceanSrc.connect(oceanLp);
+      oceanLp.connect(oceanG);
+      oceanG.connect(master);
+      oceanSrc.start();
+      this.oceanSource = oceanSrc;
+      this.oceanGain = oceanG;
+
+      const marketSrc = ctx.createBufferSource();
+      marketSrc.buffer = noiseBuffer;
+      marketSrc.loop = true;
+      const marketBp = ctx.createBiquadFilter();
+      marketBp.type = 'bandpass';
+      marketBp.frequency.value = 720;
+      marketBp.Q.value = 1.4;
+      const marketG = ctx.createGain();
+      marketG.gain.value = 0;
+      marketSrc.connect(marketBp);
+      marketBp.connect(marketG);
+      marketG.connect(master);
+      marketSrc.start();
+      this.marketSource = marketSrc;
+      this.marketGain = marketG;
+
+      const rainSrc = ctx.createBufferSource();
+      rainSrc.buffer = noiseBuffer;
+      rainSrc.loop = true;
+      const rainBp = ctx.createBiquadFilter();
+      rainBp.type = 'bandpass';
+      rainBp.frequency.value = 2300;
+      rainBp.Q.value = 0.7;
+      const rainG = ctx.createGain();
+      rainG.gain.value = 0;
+      rainSrc.connect(rainBp);
+      rainBp.connect(rainG);
+      rainG.connect(master);
+      rainSrc.start();
+      this.rainSource = rainSrc;
+      this.rainGain = rainG;
+
       this.initialized = true;
     } catch {
       // Audio unavailable
@@ -610,6 +665,37 @@ export class GameAudio {
       const sirenVol = wantedLevel > 0 ? Math.min(0.09, 0.03 + wantedLevel * 0.014) : 0;
       this.sirenGain.gain.setTargetAtTime(sirenVol, now, 0.12);
     }
+  }
+
+  public setSirenDoppler(
+    dopplerRatio: number,
+    closestDist: number,
+    wantedLevel: number,
+    isPlaying: boolean
+  ): void {
+    if (!this.initialized || !this.ctx || !this.sirenOsc || !this.sirenGain) return;
+    const now = this.ctx.currentTime;
+    if (!isPlaying || this.muted || wantedLevel <= 0) {
+      this.sirenGain.gain.setTargetAtTime(0, now, 0.12);
+      return;
+    }
+    const baseCenterHz = 740 * Math.max(0.75, Math.min(1.3, dopplerRatio));
+    this.sirenOsc.frequency.setTargetAtTime(baseCenterHz, now, 0.06);
+    const distAtten = closestDist < 999 ? Math.max(0.18, 1 - closestDist / 240) : 0.25;
+    const targetGain = Math.min(0.11, (0.032 + wantedLevel * 0.015) * distAtten);
+    this.sirenGain.gain.setTargetAtTime(targetGain, now, 0.1);
+  }
+
+  public updateAmbientMix(
+    levels: { oceanWaves: number; marketChatter: number; rainPatter: number },
+    isPlaying: boolean
+  ): void {
+    if (!this.initialized || !this.ctx) return;
+    const now = this.ctx.currentTime;
+    const active = isPlaying && !this.muted;
+    this.oceanGain?.gain.setTargetAtTime(active ? levels.oceanWaves * 0.065 : 0, now, 0.2);
+    this.marketGain?.gain.setTargetAtTime(active ? levels.marketChatter * 0.028 : 0, now, 0.22);
+    this.rainGain?.gain.setTargetAtTime(active ? levels.rainPatter * 0.075 : 0, now, 0.16);
   }
 
   public playImpact(strength = 0.6): void {
@@ -935,6 +1021,9 @@ export class GameAudio {
       this.driftSource?.stop();
       this.sirenOsc?.stop();
       this.sirenLfo?.stop();
+      this.oceanSource?.stop();
+      this.marketSource?.stop();
+      this.rainSource?.stop();
       void this.ctx?.close();
     } catch {
       // ignore
